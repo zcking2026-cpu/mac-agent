@@ -121,9 +121,24 @@ TARGET_BIN="${INSTALL_DIR}/mac-agentd"
 CONFIG_PATH="${HOME}/.config/mac-agent/daemon.json"
 
 mkdir -p "${INSTALL_DIR}"
-cp "${SRC_BIN}" "${TARGET_BIN}"
-chmod 0755 "${TARGET_BIN}"
-echo "Installed ${TARGET_BIN} (arch=${ARCH})"
+if [[ -e "${TARGET_BIN}" && "${SRC_BIN}" -ef "${TARGET_BIN}" ]]; then
+  chmod 0755 "${TARGET_BIN}"
+  echo "Binary already in place at ${TARGET_BIN} (arch=${ARCH})"
+else
+  TMP_BIN="$(mktemp "${INSTALL_DIR}/.mac-agentd.tmp.XXXXXX")"
+  cleanup_tmp_bin() {
+    if [[ -n "${TMP_BIN:-}" ]]; then
+      rm -f "${TMP_BIN}"
+    fi
+  }
+  trap cleanup_tmp_bin EXIT
+  cp "${SRC_BIN}" "${TMP_BIN}"
+  chmod 0755 "${TMP_BIN}"
+  mv -f "${TMP_BIN}" "${TARGET_BIN}"
+  TMP_BIN=""
+  trap - EXIT
+  echo "Installed ${TARGET_BIN} (arch=${ARCH})"
+fi
 
 if [[ ! -f "${CONFIG_PATH}" ]]; then
   INIT_ARGS=()
@@ -136,7 +151,11 @@ if [[ ! -f "${CONFIG_PATH}" ]]; then
   if [[ -n "${EXTRA_HOSTS}" ]]; then
     INIT_ARGS+=(--extra-hosts "${EXTRA_HOSTS}")
   fi
-  "${TARGET_BIN}" init "${INIT_ARGS[@]}"
+  if [[ ${#INIT_ARGS[@]} -gt 0 ]]; then
+    "${TARGET_BIN}" init "${INIT_ARGS[@]}"
+  else
+    "${TARGET_BIN}" init
+  fi
 else
   echo "Preserving existing config at ${CONFIG_PATH}."
   if [[ "${ENABLE_TLS}" -eq 1 || -n "${LISTEN_ADDR}" || -n "${EXTRA_HOSTS}" ]]; then
@@ -149,7 +168,7 @@ fi
 
 echo
 echo "Setup complete."
-if [[ ":${PATH}:" != *":${INSTALL_DIR}:"* ]]; then
+if [[ ":${PATH:-}:" != *":${INSTALL_DIR}:"* ]]; then
   echo "Tip: add ${INSTALL_DIR} to your PATH (e.g. export PATH=\"\$HOME/.local/bin:\$PATH\")."
 fi
 echo "Reminder: keep the Mac on AC power and ensure AC sleep is disabled ('sudo pmset -c sleep 0') for lock-screen builds."

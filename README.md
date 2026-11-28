@@ -36,31 +36,6 @@
 | `mac_sim_logs` | Fetch Simulator unified console logs (`--last`) and `DiagnosticReports` crash summaries. |
 | `mac_sim_record` | Record Simulator MP4 video headlessly (`start`, `stop`, `status`, `frames` returning `1..8` PNG keyframes, `pull` MP4 to Windows). |
 
-> Note: Count check — Core (8) + Artifacts/Sim (9 above? Let's recount carefully!):
-> Let's check:
-> 1. `mac_status`
-> 2. `mac_env_doctor`
-> 3. `mac_env_install`
-> 4. `mac_host_exec`
-> 5. `mac_sync`
-> 6. `mac_exec`
-> 7. `mac_job_logs`
-> 8. `mac_job_cancel`
-> 9. `mac_artifacts`
-> 10. `mac_sim_list`
-> 11. `mac_sim_run`
-> 12. `mac_sim_control`
-> 13. `mac_sim_ui`
-> 14. `mac_sim_debug`
-> 15. `mac_sim_screenshot`
-> 16. `mac_sim_logs`
-> 17. `mac_sim_record`
-> 18. `mac_desktop_capture`
-> 19. `mac_desktop_control`
-> 20. `mac_device`
-> 21. `mac_signing`
-Aha! Core is 8, Artifacts + Simulator is 9 (total 17), Desktop + Physical Devices + Signing is 4 (17 + 4 = 21)! Catching that section heading count `Artifacts, iOS Simulator & Video Recording (9)` before writing is why counting matters! Let's continue checking the remaining content:
-
 ### Mac Desktop GUI, Physical Devices & Signing (4)
 | Tool | Purpose |
 | :--- | :--- |

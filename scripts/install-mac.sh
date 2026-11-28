@@ -13,7 +13,7 @@ Options:
   --listen <addr>          Listen address passed to `mac-agentd init` (default: 0.0.0.0:7820)
   --tls                    Enable self-signed TLS during `mac-agentd init`
   --extra-hosts <list>     Comma-separated SAN hosts/IPs passed to `mac-agentd init`
-  --sign-identity <name>   Optional codesign identity to sign ~/.local/bin/mac-agentd after install
+  --sign-identity <name>   Optional codesign identity to sign mac-agentd before atomic install
   -h, --help               Show this help message
 EOF
 }
@@ -133,28 +133,29 @@ TARGET_BIN="${INSTALL_DIR}/mac-agentd"
 CONFIG_PATH="${HOME}/.config/mac-agent/daemon.json"
 
 mkdir -p "${INSTALL_DIR}"
-if [[ -e "${TARGET_BIN}" && "${SRC_BIN}" -ef "${TARGET_BIN}" ]]; then
+if [[ -z "${SIGN_IDENTITY}" && -e "${TARGET_BIN}" && "${SRC_BIN}" -ef "${TARGET_BIN}" ]]; then
   chmod 0755 "${TARGET_BIN}"
   echo "Binary already in place at ${TARGET_BIN} (arch=${ARCH})"
 else
-  TMP_BIN="$(mktemp "${INSTALL_DIR}/.mac-agentd.tmp.XXXXXX")"
-  cleanup_tmp_bin() {
-    if [[ -n "${TMP_BIN:-}" ]]; then
-      rm -f "${TMP_BIN}"
+  STAGE_DIR="$(mktemp -d "${INSTALL_DIR}/.mac-agentd.stage.XXXXXX")"
+  cleanup_stage() {
+    if [[ -n "${STAGE_DIR:-}" ]]; then
+      rm -rf "${STAGE_DIR}"
     fi
   }
-  trap cleanup_tmp_bin EXIT
-  cp "${SRC_BIN}" "${TMP_BIN}"
-  chmod 0755 "${TMP_BIN}"
-  mv -f "${TMP_BIN}" "${TARGET_BIN}"
-  TMP_BIN=""
+  trap cleanup_stage EXIT
+  STAGE_BIN="${STAGE_DIR}/mac-agentd"
+  cp "${SRC_BIN}" "${STAGE_BIN}"
+  chmod 0755 "${STAGE_BIN}"
+  if [[ -n "${SIGN_IDENTITY}" ]]; then
+    echo "Codesigning ${STAGE_BIN} with identity '${SIGN_IDENTITY}'..."
+    codesign --force --identifier "com.macagent.daemon" --sign "${SIGN_IDENTITY}" "${STAGE_BIN}"
+  fi
+  mv -f "${STAGE_BIN}" "${TARGET_BIN}"
+  rm -rf "${STAGE_DIR}"
+  STAGE_DIR=""
   trap - EXIT
   echo "Installed ${TARGET_BIN} (arch=${ARCH})"
-fi
-
-if [[ -n "${SIGN_IDENTITY}" ]]; then
-  echo "Codesigning ${TARGET_BIN} with identity '${SIGN_IDENTITY}'..."
-  codesign --force --sign "${SIGN_IDENTITY}" "${TARGET_BIN}"
 fi
 
 if [[ ! -f "${CONFIG_PATH}" ]]; then

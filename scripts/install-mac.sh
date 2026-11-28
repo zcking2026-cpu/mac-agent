@@ -178,6 +178,9 @@ if [[ ! -f "${CONFIG_PATH}" ]]; then
   if [[ -n "${EXTRA_HOSTS}" ]]; then
     INIT_ARGS+=(--extra-hosts "${EXTRA_HOSTS}")
   fi
+  if [[ -n "${SIGN_IDENTITY}" ]]; then
+    INIT_ARGS+=(--codesign-identity "${SIGN_IDENTITY}")
+  fi
   if [[ ${#INIT_ARGS[@]} -gt 0 ]]; then
     "${TARGET_BIN}" init "${INIT_ARGS[@]}"
   else
@@ -185,8 +188,8 @@ if [[ ! -f "${CONFIG_PATH}" ]]; then
   fi
 else
   echo "Preserving existing config at ${CONFIG_PATH}."
-  if [[ "${ENABLE_TLS}" -eq 1 || "${NO_AUTH}" -eq 1 || -n "${LISTEN_ADDR}" || -n "${EXTRA_HOSTS}" ]]; then
-    echo "Note: --tls/--no-auth/--listen/--extra-hosts are only applied when initializing a new config (run '${TARGET_BIN} init --force ...' to regenerate)."
+  if [[ "${ENABLE_TLS}" -eq 1 || "${NO_AUTH}" -eq 1 || -n "${LISTEN_ADDR}" || -n "${EXTRA_HOSTS}" || -n "${SIGN_IDENTITY}" ]]; then
+    echo "Note: --tls/--no-auth/--listen/--extra-hosts/--codesign-identity (from --sign-identity) are only applied when initializing a new config (run '${TARGET_BIN} init --force ...' to regenerate)."
   fi
 fi
 

@@ -2,7 +2,7 @@
   "name": "mac-agent",
   "displayName": "Mac Agent",
   "description": "Autonomous macOS & iOS build, environment healing, incremental sync, interactive Simulator UI/recording, Tauri/macOS desktop debugging, and physical device signing over LAN.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "suggestedPrompts": [
     "Audit Mac toolchains, simulators, permissions, and devices with mac_env_doctor and install missing dependencies",
     "Build and launch this iOS app in the Simulator, drive the UI with mac_sim_ui, and inspect screenshots or recorded keyframes",

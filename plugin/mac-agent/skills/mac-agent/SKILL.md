@@ -3,9 +3,20 @@ name: mac-agent
 description: Offloads iOS, Swift, Xcode, CocoaPods, and macOS/Tauri builds, autonomous Mac environment healing, incremental sync, interactive iOS Simulator UI & video debugging, macOS desktop GUI automation, and physical iPhone/iPad debugging + isolated signing to a LAN Mac daemon (`mac-agentd`). Use whenever working on Windows for Apple-ecosystem builds, Simulator testing, macOS desktop debugging, or physical device runs.
 ---
 
-# Mac Agent V2 Runbook
+# Mac Agent V3 Runbook
 
 Always pass the active Windows project root directory explicitly as an absolute `workspace_path` on workspace-scoped calls (`mac_sync`, `mac_exec`, `mac_artifacts`, `mac_sim_run` with `app_path`, `mac_sim_record` with `action="pull"`, `mac_desktop_capture` with `action="record_pull"`, `mac_device` with `install`/`copy_from`, and any `save_to` write).
+
+## 0. Multi-Agent Scheduling & Hardware Leases (`mac_lease`)
+
+1. **Acquire a hardware lease before shared device/GUI work**:
+   - **Auto-allocated Simulator** (recommended for parallel agents): `mac_lease(action="acquire", resource="simulator")` (omit `target`; optional `device_name="iPhone 16"`, `boot=true`) picks an unleased Simulator, boots it if needed, and returns `lease_id` and `target` (UDID).
+   - **Explicit target or Desktop/Device**: `mac_lease(action="acquire", resource="desktop")` or `resource="device", target="<device_id>"`. Pass `force: true` only when intentionally revoking and taking over an existing lease on `desktop` or an explicit `target`.
+   - **Pass `lease_id` on hardware calls**: Include `lease_id` on `mac_sim_run`, `mac_sim_control`, `mac_sim_ui`, `mac_sim_debug`, `mac_sim_screenshot`, `mac_sim_logs`, `mac_sim_record`, `mac_desktop_capture`, `mac_desktop_control`, and `mac_device`. Passing `lease_id` prevents `409 resource_leased`, targets your leased Simulator even when `udid="booted"`, and auto-renews the sliding idle TTL (default `180`s).
+   - **Manage & release**: Use `mac_lease(action="renew"|"release", lease_id=...)` or `mac_lease(action="list")`. Leases acquired in this MCP session are also auto-released on clean stdio exit.
+2. **Global build concurrency & queued jobs (`queue_policy`)**:
+   - `mac_exec`, `mac_env_install`, and `mac_host_exec` accept `queue_policy`: `"auto"` (default: queue behind global build slot limit `max_concurrent_jobs`, fail fast on same-workspace lock), `"wait"` (also queue behind same-workspace lock), or `"fail_fast"` (return `409` immediately if busy).
+   - When a job returns `status: "queued"` (with `queue_position`, `queued_ahead`, `blocking`), poll `mac_job_logs(job_id=..., offset=0, wait_ms=15000)` until `status` leaves `"queued"`/`"running"` and `eof == true`, or cancel with `mac_job_cancel(job_id=...)`.
 
 ## 1. Self-Healing Environment Check & Host Setup
 
@@ -94,11 +105,12 @@ Always pass the active Windows project root directory explicitly as an absolute 
    - Pull container files to Mac workspace: `mac_device(action="copy_from", device_id=..., workspace_path=..., bundle_id=..., source_path="Documents/app.log", dest_path="device-logs/app.log")` (then read/pull via `mac_artifacts`).
    - Device screenshot (optional, requires `pymobiledevice3`): `mac_device(action="screenshot", device_id=...)` (optional `save_to` + `workspace_path` + `overwrite`).
 
-## 5. Long-Running Jobs, `409` Conflicts, `.macagentignore` & Containment
+## 5. Long-Running Jobs, Queued Jobs, `409` Conflicts, `.macagentignore` & Containment
 
-- **Streaming jobs**: `mac_exec`, `mac_env_install`, `mac_host_exec`, and `mac_device(action="launch", console=true)` wait up to `wait_ms` (default `15000`, max `30000`) and return `status: "running"`, `job_id`, initial `output`, and `next_offset`. Poll `mac_job_logs(job_id=..., offset=next_offset, wait_ms=15000)` until `status != "running"` and `eof == true`, or cancel with `mac_job_cancel(job_id=...)`.
+- **Streaming & queued jobs**: `mac_exec`, `mac_env_install`, `mac_host_exec`, and `mac_device(action="launch", console=true)` wait up to `wait_ms` (default `15000`, max `30000`) and return `status: "running"` (or `"queued"` when waiting in the FIFO scheduler), `job_id`, initial `output`, and `next_offset`. Poll `mac_job_logs(job_id=..., offset=next_offset, wait_ms=15000)` until `status` is terminal (`"succeeded"`/`"failed"`/`"cancelled"`/`"timed_out"`) and `eof == true`, or cancel with `mac_job_cancel(job_id=...)`.
 - **`409` conflicts & `413` size limits**:
-  - `workspace_busy`: Poll `blocking.blocking_job_id` via `mac_job_logs`, pass `exclusive: false` on read-only `mac_exec`, or cancel with `mac_job_cancel`.
+  - `workspace_busy`: Poll `blocking.blocking_job_id` via `mac_job_logs`, pass `queue_policy: "wait"` to wait in FIFO order, pass `exclusive: false` on read-only `mac_exec`, or cancel with `mac_job_cancel`.
+  - `resource_leased`: Target hardware is leased by another owner. Acquire an unleased Simulator via `mac_lease(action="acquire", resource="simulator")`, inspect active leases with `mac_lease(action="list")`, or pass `lease_id` if you hold the lease.
   - `recording_busy` / `recording_active`: Stop the active recording (`mac_sim_record(action="stop")` or `mac_desktop_capture(action="record_stop")`) before starting a new one or pulling/extracting frames.
   - `artifact_too_large` (`413`): Use `frames` / `record_frames` to inspect recordings in-context or adjust `max_artifact_bytes` in `daemon.json`.
 - **`.macagentignore` & Sync**: Built-in excludes skip `.git/`, `node_modules/`, `target/`, `Pods/`, `DerivedData/`, `.build/`, `build/`, `dist/`, `.DS_Store`, `Thumbs.db`, plus `.gitignore`. Use `!pattern` in root `.macagentignore` (e.g., `!.env`, `!build/signing.xcconfig`) or `extra_includes`/`extra_excludes`/`include_git` on `mac_sync`/`mac_exec`. Normal `delete_stale: true` only removes files originally uploaded from Windows; only set `delete_untracked: true` on `mac_sync` when intentionally purging Mac-generated non-ignored files.

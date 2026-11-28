@@ -43,6 +43,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $pluginSrc 'plugin.json') -PathType 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 # 1. Install mac-agent-mcp.exe to %USERPROFILE%\.local\bin\mac-agent-mcp.exe
+# Use NTFS rename-aside so a running binary held open by an IDE does not hit ERROR_SHARING_VIOLATION.
 $binDir = Join-Path $env:USERPROFILE '.local\bin'
 New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 $targetBin = Join-Path $binDir 'mac-agent-mcp.exe'
@@ -53,7 +54,27 @@ if (Test-Path -LiteralPath $targetBin) {
     $dstResolved = (Resolve-Path -LiteralPath $targetBin).Path
 }
 if (-not [string]::Equals($srcResolved, $dstResolved, [System.StringComparison]::OrdinalIgnoreCase)) {
+    $oldBin = "$targetBin.old"
+    $movedAsidePath = $null
+    Remove-Item -LiteralPath $oldBin -Force -ErrorAction SilentlyContinue
+
+    if (Test-Path -LiteralPath $targetBin -PathType Leaf) {
+        try {
+            Move-Item -LiteralPath $targetBin -Destination $oldBin -Force -ErrorAction Stop
+            $movedAsidePath = $oldBin
+        }
+        catch {
+            $fallbackOldBin = "$targetBin.old.$([DateTime]::UtcNow.Ticks)"
+            Move-Item -LiteralPath $targetBin -Destination $fallbackOldBin -Force -ErrorAction Stop
+            $movedAsidePath = $fallbackOldBin
+        }
+    }
+
     Copy-Item -LiteralPath $srcResolved -Destination $targetBin -Force
+    Remove-Item -LiteralPath $oldBin -Force -ErrorAction SilentlyContinue
+    if ($movedAsidePath -and ($movedAsidePath -ne $oldBin)) {
+        Remove-Item -LiteralPath $movedAsidePath -Force -ErrorAction SilentlyContinue
+    }
 }
 Write-Host "Installed binary: $targetBin"
 

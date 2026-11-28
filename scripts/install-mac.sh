@@ -9,17 +9,19 @@ Install mac-agentd to ~/.local/bin/mac-agentd, initialize ~/.config/mac-agent/da
 if missing, register the Aqua LaunchAgent, and run mac-agentd doctor.
 
 Options:
-  --bin <path>          Path to mac-agentd binary (defaults to matching arch binary nearby)
-  --listen <addr>       Listen address passed to `mac-agentd init` (default: 0.0.0.0:7820)
-  --tls                 Enable self-signed TLS during `mac-agentd init`
-  --extra-hosts <list>  Comma-separated SAN hosts/IPs passed to `mac-agentd init`
-  -h, --help            Show this help message
+  --bin <path>             Path to mac-agentd binary (defaults to matching arch binary nearby)
+  --listen <addr>          Listen address passed to `mac-agentd init` (default: 0.0.0.0:7820)
+  --tls                    Enable self-signed TLS during `mac-agentd init`
+  --extra-hosts <list>     Comma-separated SAN hosts/IPs passed to `mac-agentd init`
+  --sign-identity <name>   Optional codesign identity to sign ~/.local/bin/mac-agentd after install
+  -h, --help               Show this help message
 EOF
 }
 
 BIN_OVERRIDE=""
 LISTEN_ADDR=""
 EXTRA_HOSTS=""
+SIGN_IDENTITY=""
 ENABLE_TLS=0
 
 while [[ $# -gt 0 ]]; do
@@ -49,6 +51,16 @@ while [[ $# -gt 0 ]]; do
       ;;
     --extra-hosts=*)
       EXTRA_HOSTS="${1#--extra-hosts=}"
+      shift
+      ;;
+    --sign-identity)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "error: --sign-identity requires a non-empty value" >&2; exit 2; }
+      SIGN_IDENTITY="$2"
+      shift 2
+      ;;
+    --sign-identity=*)
+      SIGN_IDENTITY="${1#--sign-identity=}"
+      [[ -n "${SIGN_IDENTITY}" ]] || { echo "error: --sign-identity requires a non-empty value" >&2; exit 2; }
       shift
       ;;
     --tls)
@@ -138,6 +150,11 @@ else
   TMP_BIN=""
   trap - EXIT
   echo "Installed ${TARGET_BIN} (arch=${ARCH})"
+fi
+
+if [[ -n "${SIGN_IDENTITY}" ]]; then
+  echo "Codesigning ${TARGET_BIN} with identity '${SIGN_IDENTITY}'..."
+  codesign --force --sign "${SIGN_IDENTITY}" "${TARGET_BIN}"
 fi
 
 if [[ ! -f "${CONFIG_PATH}" ]]; then

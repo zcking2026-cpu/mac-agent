@@ -1,11 +1,73 @@
-# Mac Agent
+# Mac Agent (v0.2.0)
 
-`mac-agent` lets Antigravity on Windows build, test, package, and visually debug iOS (Xcode / Swift / CocoaPods / Simulator) and macOS (e.g., Tauri) projects using a Mac on your LAN—including while the Mac screen is locked.
+`mac-agent` connects AI coding agents on Windows (Antigravity, Claude Code, Cursor, Codex, or any Stdio MCP client) to a Mac on your LAN to build, test, package, and visually debug iOS (Xcode / Swift / CocoaPods / Simulator), macOS / Tauri desktop apps, and physical Apple devices.
 
 ## Architecture
 
-- **`mac-agentd` (Mac)**: Lightweight Go daemon running as a logged-in `Aqua` `LaunchAgent` (`~/Library/LaunchAgents/com.macagent.daemon.plist`) with optional `caffeinate -s` keep-awake guard and login-shell `PATH` / UTF-8 locale hydration. Exposes a Bearer-token-authenticated HTTP(S) API on `0.0.0.0:7820`.
-- **`mac-agent-mcp` (Windows)**: Local Stdio JSON-RPC 2.0 MCP server packaged as a native Antigravity plugin (`~/.gemini/config/plugins/mac-agent/`). Reads the local Windows workspace directly, runs two-phase origin-tracked incremental tar/gzip sync (no `rsync` required), streams logs, enforces Windows write containment, and returns iOS Simulator screenshots as native MCP images.
+- **`mac-agentd` (Mac, `v0.2.0`)**: Zero-dependency Go daemon running in the logged-in user's `Aqua` `LaunchAgent` (`~/Library/LaunchAgents/com.macagent.daemon.plist`) with optional `caffeinate -s` keep-awake guard and login-shell `PATH` / UTF-8 locale hydration. Exposes a Bearer-token-authenticated HTTP(S) API on `0.0.0.0:7820`, compiles and caches an embedded Swift GUI helper (`gui_helper.swift`) on demand under `~/.local/state/mac-agent/bin/`, and coordinates builds, Simulators, recordings, physical devices, and isolated signing.
+- **`mac-agent-mcp` (Windows, `v0.2.0`)**: Zero-dependency Go Stdio JSON-RPC 2.0 MCP server packaged as an Antigravity plugin (`~/.gemini/config/plugins/mac-agent/`) and configurable for any MCP client via `mac-agent-mcp print-config`. Exposes **21 MCP tools**, performs two-phase origin-tracked incremental tar/gzip workspace sync, streams logs, enforces Windows write containment, and returns screenshots and video keyframes as native MCP `image` blocks.
+
+---
+
+## MCP Tools Overview (21 Tools)
+
+### Core Build, Sync & Environment (8)
+| Tool | Purpose |
+| :--- | :--- |
+| `mac_status` | Quick check of daemon health, OS/arch, basic toolchains, disk free space, anti-sleep state, and active jobs. |
+| `mac_env_doctor` | Deep audit of Mac toolchains (`xcode`, `simctl`, `swift`, `cargo`, `rustup_targets`, `node`, `pnpm`, `pod`, `axe`, `ffmpeg`, `pymobiledevice3`), Simulator runtimes, physical devices, signing status, screen lock, TCC permissions, and auto-install specs. |
+| `mac_env_install` | Autonomously install missing dependencies via allowlisted managers (`brew`, `rustup`, `xcode`, `pipx`, `simctl`) as an async job and auto-refresh daemon `PATH` on success. |
+| `mac_host_exec` | Run policy-controlled, non-sudo, audit-logged host diagnostics (`command` or `argv`) outside a workspace (defaults `cwd` to `$HOME`). |
+| `mac_sync` | Incrementally sync a Windows `workspace_path` to the Mac while preserving Mac-generated caches and lockfiles. |
+| `mac_exec` | Auto-sync and run a workspace command (`command` or `argv`, optional `subdir`, `exclusive`, `wait_ms`, `timeout_sec`). |
+| `mac_job_logs` | Poll job status and stream incremental logs by byte `offset` or `tail_lines`. |
+| `mac_job_cancel` | Terminate a running remote job and its process group. |
+
+### Artifacts, iOS Simulator & Video Recording (9)
+| Tool | Purpose |
+| :--- | :--- |
+| `mac_artifacts` | `list` remote build files by glob or `pull` a file/bundle (`.dmg`, `.app`, `.ipa`, `.xcresult`, lockfile) to a guarded Windows path. |
+| `mac_sim_list` | List available Apple Simulators with UDID, device name, runtime, and state. |
+| `mac_sim_run` | Headlessly boot a Simulator (auto-selecting an iPhone if `udid` omitted), install `.app`, and launch `bundle_id`. |
+| `mac_sim_control` | Explicitly `boot`, `shutdown`, or `terminate` an app on an iOS Simulator. |
+| `mac_sim_ui` | Interactive UI automation via AXe (`describe_ui`, `tap` by `id`/`label`/`value`/`x`+`y`, `swipe`, `type`, `button`). |
+| `mac_sim_debug` | Native `xcrun simctl` debug actions (`openurl`, `push`, `privacy`, `appearance`, `pbcopy`, `location`). |
+| `mac_sim_screenshot` | Capture Simulator PNG as an inline MCP `image` block (optionally saving to a guarded Windows path). |
+| `mac_sim_logs` | Fetch Simulator unified console logs (`--last`) and `DiagnosticReports` crash summaries. |
+| `mac_sim_record` | Record Simulator MP4 video headlessly (`start`, `stop`, `status`, `frames` returning `1..8` PNG keyframes, `pull` MP4 to Windows). |
+
+> Note: Count check — Core (8) + Artifacts/Sim (9 above? Let's recount carefully!):
+> Let's check:
+> 1. `mac_status`
+> 2. `mac_env_doctor`
+> 3. `mac_env_install`
+> 4. `mac_host_exec`
+> 5. `mac_sync`
+> 6. `mac_exec`
+> 7. `mac_job_logs`
+> 8. `mac_job_cancel`
+> 9. `mac_artifacts`
+> 10. `mac_sim_list`
+> 11. `mac_sim_run`
+> 12. `mac_sim_control`
+> 13. `mac_sim_ui`
+> 14. `mac_sim_debug`
+> 15. `mac_sim_screenshot`
+> 16. `mac_sim_logs`
+> 17. `mac_sim_record`
+> 18. `mac_desktop_capture`
+> 19. `mac_desktop_control`
+> 20. `mac_device`
+> 21. `mac_signing`
+Aha! Core is 8, Artifacts + Simulator is 9 (total 17), Desktop + Physical Devices + Signing is 4 (17 + 4 = 21)! Catching that section heading count `Artifacts, iOS Simulator & Video Recording (9)` before writing is why counting matters! Let's continue checking the remaining content:
+
+### Mac Desktop GUI, Physical Devices & Signing (4)
+| Tool | Purpose |
+| :--- | :--- |
+| `mac_desktop_capture` | For unlocked Mac displays (e.g., Tauri/macOS apps): `windows`, `screenshot` (window or display as MCP `image`), and video recording (`record_start`, `record_stop`, `record_status`, `record_frames`, `record_pull`). |
+| `mac_desktop_control` | Inspect Accessibility UI trees (`ui_tree`), manage app lifecycle (`launch`, `activate`, `quit`), and send CGEvent input (`click`, `double_click`, `right_click`, `move`, `drag`, `scroll`, `type`, `hotkey`). |
+| `mac_device` | Physical iPhone/iPad debugging via `xcrun devicectl` (`list`, `install`, `launch` with `console=true` job streaming, `terminate`, `copy_from`) and optional `pymobiledevice3` `screenshot`. |
+| `mac_signing` | Inspect signing identities/profiles (`status`) and manage the isolated build keychain (`create_keychain`, `unlock_keychain`, `lock_keychain`). Never touches `login.keychain-db` or accepts passwords over MCP. |
 
 ---
 
@@ -17,7 +79,7 @@ From the repository root on Windows (requires Go 1.27+; zero third-party Go depe
 
 ```powershell
 .\scripts\build.ps1
-# If Windows PowerShell blocks local scripts (Restricted execution policy):
+# If PowerShell blocks local scripts (Restricted execution policy):
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 ```
 
@@ -33,30 +95,59 @@ Copy the matching `mac-agentd-darwin-*` binary and `scripts/install-mac.sh` to t
 ```bash
 chmod +x install-mac.sh
 ./install-mac.sh                # HTTP on 0.0.0.0:7820
-# or enable self-signed TLS:
+# Enable self-signed TLS (recommended):
 ./install-mac.sh --tls
-# or customize bind address:
-./install-mac.sh --tls --listen 0.0.0.0:7820
+# Optional custom listen address, TLS SANs, or codesign identity (recommended for TCC stability):
+./install-mac.sh --tls --listen 0.0.0.0:7820 --sign-identity "Apple Development: Your Name (TEAMID)"
 ```
 
-`install-mac.sh` installs `~/.local/bin/mac-agentd`, initializes `~/.config/mac-agent/daemon.json` (`0600`) if absent, prints a ready-to-use `client.json` snippet (URL, 256-bit Bearer token, and `tls_fingerprint` if `--tls` was enabled), loads the `com.macagent.daemon` `LaunchAgent`, and runs `mac-agentd doctor`.
+`install-mac.sh` installs `~/.local/bin/mac-agentd`, optionally codesigns it (`--sign-identity`), initializes `~/.config/mac-agent/daemon.json` (`0600`) if absent, prints a ready-to-use `client.json` snippet (URL, 256-bit Bearer token, and `tls_fingerprint` if `--tls` was enabled), loads the `com.macagent.daemon` `LaunchAgent`, and runs `mac-agentd doctor`.
 
 Useful Mac commands:
 - `mac-agentd status` — check local daemon health, keep-awake state, and active jobs
 - `mac-agentd doctor` — verify Xcode, `xcrun simctl`, `swift`, `cargo`, `node`, `pnpm`, `pod`, `pmset`, and `LaunchAgent`
-- `mac-agentd uninstall-service` — unload and remove the `LaunchAgent` plist
+- `mac-agentd signing import-cert --p12 <file.p12> [--profile <file.mobileprovision>]` — import a signing certificate & provisioning profile into the isolated build keychain
+- `mac-agentd install-service` / `mac-agentd uninstall-service` — install or remove the `Aqua` `LaunchAgent` plist
 
 ### 3. Lock-Screen Power & Sleep Checklist (Mac)
 
-macOS **screen lock** keeps the `Aqua` `LaunchAgent` and headless `xcrun simctl` working, whereas **system sleep** or **lid-close clamshell sleep** suspends networking and active builds:
+macOS **screen lock** keeps the `Aqua` `LaunchAgent`, headless `xcrun simctl` / `axe` UI & video recording, `mac_device`, and `mac_signing` working, whereas **system sleep** or **lid-close clamshell sleep** suspends networking and active builds:
 
 - [ ] Connect the Mac to **AC power**.
 - [ ] Disable system sleep on AC power (**System Settings → Energy / Battery**, or run `sudo pmset -c sleep 0`). Display sleep (`pmset -c displaysleep 10`) can stay enabled safely.
 - [ ] Leave `keep_awake: true` in `~/.config/mac-agent/daemon.json` so `mac-agentd` runs `caffeinate -s -w <pid>`.
-- [ ] For MacBooks, either keep the lid open (with the screen locked) or verify clamshell AC sleep settings (`pmset -g`).
-- [ ] Ensure Xcode license and Simulator runtimes have been launched/accepted at least once (`sudo xcodebuild -license accept` if needed).
+- [ ] For MacBooks, keep the lid open (with the screen locked) or verify clamshell AC sleep settings (`pmset -g`).
+- [ ] Accept the Xcode license and install initial Simulator runtimes (`sudo xcodebuild -license accept` if prompted; missing iOS runtimes can also be downloaded via `mac_env_install`).
 
-### 4. Install the Windows Antigravity Plugin
+> **Note on Desktop GUI (`mac_desktop_capture` / `mac_desktop_control`):** macOS blocks WindowServer capture and CGEvent injection while the screen is locked (`409 screen_locked`). Unlock the Mac display when interactively debugging macOS/Tauri desktop windows.
+
+### 4. One-Time macOS TCC Permissions Setup (Desktop GUI Only)
+
+Headless iOS builds, `mac_sim_*`, `mac_device`, and `mac_signing` do **not** require desktop TCC grants. To capture or drive macOS/Tauri desktop windows with `mac_desktop_capture` and `mac_desktop_control`, grant one-time permissions on the Mac to `~/.local/bin/mac-agentd` (the responsible binary running in your `Aqua` `LaunchAgent`):
+
+1. **Accessibility** (for `ui_tree`, `click`, `drag`, `scroll`, `type`, `hotkey`):
+   - Open **System Settings → Privacy & Security → Accessibility** (or run `open 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'`), click **+**, press `Cmd+Shift+G`, select `~/.local/bin/mac-agentd`, and enable it.
+2. **Screen Recording** (for `screenshot` and `record_start`):
+   - Open **System Settings → Privacy & Security → Screen Recording** (or run `open 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'`), add `~/.local/bin/mac-agentd`, and enable it.
+3. **Preserve grants across upgrades (`--sign-identity`)**:
+   - Unsigned binaries can lose macOS TCC trust when replaced. Pass `--sign-identity "<name>"` (an Apple Development cert or a local Code Signing cert created in Keychain Access) to `./install-mac.sh` whenever installing or upgrading `mac-agentd` so the designated requirement stays stable.
+   - Verify permissions remotely anytime with `mac_env_doctor`.
+
+### 5. Isolated Build Keychain Setup (Physical Device Signing)
+
+For physical iPhone/iPad builds (`xcodebuild` + `mac_device`), `mac-agentd` uses a dedicated keychain at `~/.local/state/mac-agent/keychains/mac-agent-build.keychain-db` with a Mac-local passphrase stored at `~/.config/mac-agent/signing.key` (`0600`). It **never** touches `login.keychain-db` and **never** accepts passwords over MCP.
+
+Run once directly on the Mac to import your `.p12` certificate (and optional `.mobileprovision`):
+
+```bash
+mac-agentd signing import-cert --p12 ~/certs/dev.p12 --profile ~/certs/dev.mobileprovision
+```
+
+You will be prompted on stdin for the `.p12` password (or set `P12_PASSWORD` in the Mac terminal); `mac-agentd` creates/unlocks the build keychain, imports the certificate with `-T /usr/bin/codesign -T /usr/bin/security`, sets the key partition list (`apple-tool:,apple:,codesign:`), installs the provisioning profile, and redacts all secrets from errors and audit logs. From Windows, agents can then inspect status and unlock/lock the build keychain with `mac_signing`.
+
+### 6. Install on Windows & Configure Any MCP Client
+
+#### Option A: Antigravity Plugin (Automated Installer)
 
 Run on Windows using the URL, token, and optional TLS fingerprint printed by `mac-agentd init`:
 
@@ -70,10 +161,31 @@ Run on Windows using the URL, token, and optional TLS fingerprint printed by `ma
 ```
 
 Optional flags:
-- `-AllowedOutputDirs @("$env:USERPROFILE\Downloads")` — permit `mac_artifacts` (`action="pull"`) and `mac_sim_screenshot` (`save_to`) to write outside the active project workspace into these directories.
+- `-AllowedOutputDirs @("$env:USERPROFILE\Downloads")` — permit `mac_artifacts`, `mac_sim_screenshot`, `mac_sim_record(action="pull")`, `mac_desktop_capture`, and `mac_device(action="screenshot")` to write outside the active project workspace into these directories.
 - `-Force` — overwrite an existing `%USERPROFILE%\.config\mac-agent\client.json` (otherwise preserved).
 
-The installer places `mac-agent-mcp.exe` at `%USERPROFILE%\.local\bin\mac-agent-mcp.exe`, installs the plugin into `%USERPROFILE%\.gemini\config\plugins\mac-agent\` (without modifying `%USERPROFILE%\.gemini\config\config.json`), and runs `mac-agent-mcp.exe check` to verify auth, TLS pinning, and Mac toolchains. Manage/toggle the plugin from Antigravity's Customizations UI.
+This installs `%USERPROFILE%\.local\bin\mac-agent-mcp.exe`, installs the plugin into `%USERPROFILE%\.gemini\config\plugins\mac-agent\`, and runs `mac-agent-mcp.exe check`.
+
+#### Option B: Print Config for Antigravity, Claude Code, Cursor, Codex, or Generic MCP
+
+Ensure `%USERPROFILE%\.config\mac-agent\client.json` is configured (or set `MAC_AGENT_URL` / `MAC_AGENT_TOKEN` / `MAC_AGENT_TLS_FINGERPRINT`), verify connectivity with `mac-agent-mcp.exe check`, and print a ready-to-paste client configuration:
+
+```powershell
+# Antigravity (~/.gemini/antigravity/mcp_config.json or plugin mcp_config.json):
+.\dist\mac-agent-mcp-windows-amd64.exe print-config --client antigravity
+
+# Claude Code / Claude Desktop (.mcp.json or claude_desktop_config.json):
+.\dist\mac-agent-mcp-windows-amd64.exe print-config --client claude
+
+# Cursor (.cursor/mcp.json):
+.\dist\mac-agent-mcp-windows-amd64.exe print-config --client cursor
+
+# OpenAI Codex (~/.codex/config.toml — outputs TOML [mcp_servers.mac-agent]):
+.\dist\mac-agent-mcp-windows-amd64.exe print-config --client codex
+
+# Generic MCP JSON (override binary path with --bin if desired):
+.\dist\mac-agent-mcp-windows-amd64.exe print-config --client generic --bin "$env:USERPROFILE\.local\bin\mac-agent-mcp.exe"
+```
 
 ---
 
@@ -104,20 +216,14 @@ Because deletions are **origin-tracked** (`delete_stale: true`), Mac-generated f
 
 ---
 
-## Security & Path Containment
+## Security, Policy Controls & Path Containment
 
 - **Authentication**: Every `/v1/*` endpoint requires `Authorization: Bearer <256-bit-token>` checked via constant-time comparison (`crypto/subtle`). Config files are written with mode `0600`.
 - **Optional TLS Pinning**: `mac-agentd init --tls` generates an ECDSA P-256 certificate with LAN/hostname SANs; `mac-agent-mcp` verifies the exact leaf SHA-256 `tls_fingerprint` in constant time.
-- **Mac Containment**: All sync paths, `mac_exec` `subdir`s, `mac_artifacts` pulls, and `mac_sim_run` `app_path`s are strictly confined to `~/mac-agent-workspaces/<workspace_id>` with deepest-existing-ancestor symlink checks.
-- **Windows Containment**: `mac_artifacts(action="pull")` and `mac_sim_screenshot(save_to=...)` require explicit `workspace_path`, refuse writes outside `workspace_path` + `allowed_output_dirs`, write atomically, and leave `overwrite` as `false` by default.
-- **Fail-Fast Locking**: Overlapping exclusive `mac_exec` or `mac_sync` calls fail immediately with `409 Conflict` (`workspace_busy`) and blocking job metadata rather than silently queueing stale builds.
-
----
-
-## Phase 2 Roadmap
-
-V1 reserves seams for physical iPhone/iPad workflows without re-architecting the daemon or MCP bridge:
-- **Physical Device Debugging (`/v1/devices/*`, `DeviceDriver`)**: `xcrun devicectl` device discovery, app install, and console log streaming plugged directly into V1's job/log engine (`mac_job_logs` / `mac_job_cancel`).
-- **Lock-Screen Signing (`/v1/signing/*`)**: Dedicated isolated build keychain (`mac-agent-build.keychain-db`) for unattended signing without interactive desktop prompts or modifying the login keychain.
-
-In V1, `/v1/devices/*` and `/v1/signing/*` return HTTP `501` (`not_implemented`).
+- **No Sudo / Policy Controls (`daemon.json`)**:
+  - `block_sudo` (default `true`): blocks `sudo`, `su`, `doas`, and `with administrator privileges` across `mac_exec` and `mac_host_exec` with HTTP `403 sudo_blocked`.
+  - `allow_host_exec` (default `true`) and `allow_env_install` (default `true`): toggle `mac_host_exec` and `mac_env_install` (only allowlisted `brew`, `rustup`, `xcode`, `pipx`, `simctl` actions are accepted by `mac_env_install`, invoked without a shell).
+  - `max_recording_sec` (default `120`, max `600`), `recording_retention_count` (default `20`), `recording_retention_days` (default `7`): bound MP4 video recording duration and disk retention.
+- **Mac Containment**: All sync paths, `mac_exec` `subdir`s, `mac_artifacts` pulls, `mac_sim_run` `app_path`s, and `mac_device` `install`/`copy_from` workspace paths are strictly confined to `~/mac-agent-workspaces/<workspace_id>` with deepest-existing-ancestor symlink checks.
+- **Windows Containment**: `mac_artifacts(action="pull")`, `mac_sim_screenshot(save_to=...)`, `mac_sim_record(action="pull")`, `mac_desktop_capture(action="screenshot"|"record_pull")`, and `mac_device(action="screenshot")` require explicit `workspace_path` when writing locally, refuse writes outside `workspace_path` + `allowed_output_dirs`, write atomically, and leave `overwrite` as `false` by default.
+- **Fail-Fast Conflict Locking**: Overlapping exclusive `mac_exec`, `mac_sync`, or `mac_env_install` calls fail immediately with `409 workspace_busy`; overlapping recordings on the same target fail with `409 recording_busy`.

@@ -10,7 +10,7 @@ type ConcurrencyInfo struct {
 	MaxQueuedJobs     int `json:"max_queued_jobs"`
 }
 
-// LeaseAcquireRequest is sent to POST /v1/leases/acquire.
+// LeaseAcquireRequest is sent to POST /v1/leases.
 type LeaseAcquireRequest struct {
 	Resource   string `json:"resource"`
 	Target     string `json:"target,omitempty"`

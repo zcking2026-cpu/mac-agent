@@ -298,7 +298,7 @@ func registerJobLogsTool(srv *Server, cli *client.Client) {
 func registerJobCancelTool(srv *Server, cli *client.Client) {
 	srv.RegisterTool(ToolDef{
 		Name:        "mac_job_cancel",
-		Description: "Terminate a running remote job and its process group on the Mac.",
+		Description: "Cancel a queued or running remote job and terminate its process group.",
 		InputSchema: objectSchema(map[string]any{
 			"job_id": stringProp("Job ID to cancel."),
 		}, []string{"job_id"}),

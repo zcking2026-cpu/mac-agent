@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -723,6 +725,229 @@ func TestCLIStatusV3OutputAndServeRestartTeardown(t *testing.T) {
 	}
 	if !strings.Contains(serveStderr.String(), "upgrade committed; draining and restarting") {
 		t.Fatalf("expected restart drain log on stderr, got: %s", serveStderr.String())
+	}
+}
+
+func TestCLIServeRestartPostShutdownTeardown(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	listenAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	serveDir := t.TempDir()
+	serveCfgPath := filepath.Join(serveDir, "daemon.json")
+	serveCfg := config.DefaultDaemonConfig()
+	serveCfg.ListenAddr = listenAddr
+	serveCfg.AllowNoAuth = true
+	serveCfg.KeepAwake = false
+	serveCfg.WorkspaceRoot = filepath.Join(serveDir, "ws")
+	serveCfg.StateDir = filepath.Join(serveDir, "state")
+	if err := config.SaveDaemonConfig(serveCfgPath, serveCfg); err != nil {
+		t.Fatalf("SaveDaemonConfig serve: %v", err)
+	}
+
+	targetExe := filepath.Join(serveDir, "mac-agentd-target")
+	if err := os.WriteFile(targetExe, []byte("OLD"), 0o755); err != nil {
+		t.Fatalf("write targetExe: %v", err)
+	}
+
+	origBuild := buildDaemonRuntimeFn
+	origExec := execOrRollbackFn
+	origDelay := restartDrainDelay
+	t.Cleanup(func() {
+		buildDaemonRuntimeFn = origBuild
+		execOrRollbackFn = origExec
+		restartDrainDelay = origDelay
+	})
+
+	sleepCmd := "sleep 5"
+	if runtime.GOOS == "windows" {
+		sleepCmd = "ping -n 6 127.0.0.1 >nul"
+	}
+
+	inHandlerCh := make(chan struct{})
+	releaseHandlerCh := make(chan struct{})
+	var lateMu sync.Mutex
+	var lateJobIDs []string
+
+	restartDrainDelay = 5 * time.Millisecond
+	var runtimeRef daemonRuntime
+	buildDaemonRuntimeFn = func(cfg config.DaemonConfig, cfgPath string, keepAwakeActive bool, restartCh chan<- daemon.UpgradeRestartRequest) daemonRuntime {
+		rt := origBuild(cfg, cfgPath, keepAwakeActive, restartCh)
+		rt.upgrader.TargetGOOS = "darwin"
+		rt.upgrader.TargetGOARCH = "arm64"
+		rt.upgrader.ResolveExe = func() (string, error) { return targetExe, nil }
+		rt.upgrader.VerifyBinary = func(_ context.Context, _ string) (string, string, string, error) {
+			return "0.3.1", "darwin", "arm64", nil
+		}
+		origHandler := rt.handler
+		rt.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/_test/toctou" {
+				close(inHandlerCh)
+				<-releaseHandlerCh
+				j1, err1 := rt.jobMgr.Start(context.Background(), protocol.JobStartRequest{
+					WorkspaceID: "ws-toctou",
+					Command:     sleepCmd,
+					WaitMs:      10,
+				})
+				if err1 != nil {
+					http.Error(w, err1.Error(), http.StatusInternalServerError)
+					return
+				}
+				j2, err2 := rt.jobMgr.Start(context.Background(), protocol.JobStartRequest{
+					WorkspaceID: "ws-toctou",
+					Command:     sleepCmd,
+					QueuePolicy: "wait",
+					WaitMs:      10,
+				})
+				if err2 != nil {
+					http.Error(w, err2.Error(), http.StatusInternalServerError)
+					return
+				}
+				lateMu.Lock()
+				lateJobIDs = append(lateJobIDs, j1.JobID, j2.JobID)
+				lateMu.Unlock()
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			origHandler.ServeHTTP(w, r)
+		})
+		runtimeRef = rt
+		return rt
+	}
+
+	var execCalled atomic.Bool
+	var execCalledExe string
+	var activeAtExec, queuedAtExec int
+	execOrRollbackFn = func(exe string, _ []string, _ []string) error {
+		execCalledExe = exe
+		activeAtExec = len(runtimeRef.jobMgr.ActiveJobs())
+		queuedAtExec = len(runtimeRef.jobMgr.QueuedJobs())
+		execCalled.Store(true)
+		return nil
+	}
+
+	var serveStderr bytes.Buffer
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- cmdServe([]string{"--config", serveCfgPath}, &serveStderr)
+	}()
+
+	baseURL := "http://" + listenAddr
+	hc := &http.Client{Timeout: 5 * time.Second}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, gErr := hc.Get(baseURL + "/v1/health")
+		if gErr == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Start an initial job to be cancelled by the pre-shutdown teardown pass.
+	jobBody, _ := json.Marshal(protocol.JobStartRequest{
+		WorkspaceID: "ws-initial",
+		Command:     sleepCmd,
+		WaitMs:      10,
+	})
+	jResp, err := hc.Post(baseURL+"/v1/jobs", "application/json", bytes.NewReader(jobBody))
+	if err != nil {
+		t.Fatalf("POST /v1/jobs: %v", err)
+	}
+	var initialJob protocol.JobInfo
+	_ = json.NewDecoder(jResp.Body).Decode(&initialJob)
+	_ = jResp.Body.Close()
+	if initialJob.Status != protocol.JobRunning {
+		t.Fatalf("expected running initial job, got %+v", initialJob)
+	}
+
+	// Hold an in-flight HTTP request open across the pre-shutdown teardown pass.
+	toctouDone := make(chan int, 1)
+	toctouErr := make(chan error, 1)
+	go func() {
+		longClient := &http.Client{Timeout: 10 * time.Second}
+		resp, reqErr := longClient.Get(baseURL + "/_test/toctou")
+		if reqErr != nil {
+			toctouErr <- reqErr
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		toctouDone <- resp.StatusCode
+	}()
+	<-inHandlerCh
+
+	payload := append([]byte{0xcf, 0xfa, 0xed, 0xfe}, []byte("NEW-DAEMON")...)
+	sum := sha256.Sum256(payload)
+	sumHex := hex.EncodeToString(sum[:])
+	uResp, err := hc.Post(baseURL+"/v1/daemon/upgrade?sha256="+sumHex+"&force=true", "application/octet-stream", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("POST /v1/daemon/upgrade: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, uResp.Body)
+	_ = uResp.Body.Close()
+	if uResp.StatusCode != http.StatusOK {
+		t.Fatalf("upgrade status = %d, want 200", uResp.StatusCode)
+	}
+
+	// Wait until the pre-shutdown pass cancels the initial job; srv.Shutdown remains
+	// blocked waiting for /_test/toctou, so execOrRollbackFn must not have run yet.
+	cancelDeadline := time.Now().Add(4 * time.Second)
+	cancelledInitial := false
+	for time.Now().Before(cancelDeadline) {
+		info, gErr := runtimeRef.jobMgr.Get(initialJob.JobID)
+		if gErr == nil && info.Status == protocol.JobCancelled && len(runtimeRef.jobMgr.ActiveJobs()) == 0 {
+			cancelledInitial = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !cancelledInitial {
+		t.Fatalf("initial job was not cancelled by pre-shutdown teardown")
+	}
+	if execCalled.Load() {
+		t.Fatalf("execOrRollbackFn called before in-flight HTTP handler finished")
+	}
+
+	// Simulate late jobs spawned after the pre-shutdown pass while srv.Shutdown waits.
+	close(releaseHandlerCh)
+	select {
+	case reqErr := <-toctouErr:
+		t.Fatalf("in-flight /_test/toctou failed: %v", reqErr)
+	case status := <-toctouDone:
+		if status != http.StatusOK {
+			t.Fatalf("/_test/toctou status = %d, want 200", status)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for /_test/toctou")
+	}
+
+	if sErr := <-serveDone; sErr != nil {
+		t.Fatalf("cmdServe returned error after upgrade: %v (stderr=%s)", sErr, serveStderr.String())
+	}
+	if !execCalled.Load() || execCalledExe != targetExe {
+		t.Fatalf("execOrRollbackFn called=%v target=%q, want true/%q", execCalled.Load(), execCalledExe, targetExe)
+	}
+	if activeAtExec != 0 || queuedAtExec != 0 {
+		t.Fatalf("jobs leaked into execOrRollbackFn: active=%d queued=%d, want 0/0", activeAtExec, queuedAtExec)
+	}
+
+	lateMu.Lock()
+	ids := append([]string(nil), lateJobIDs...)
+	lateMu.Unlock()
+	if len(ids) != 2 {
+		t.Fatalf("expected 2 late jobs, got %v", ids)
+	}
+	for _, id := range ids {
+		info, gErr := runtimeRef.jobMgr.Get(id)
+		if gErr != nil || info.Status != protocol.JobCancelled {
+			t.Fatalf("late job %s = (%+v, %v), want JobCancelled", id, info, gErr)
+		}
 	}
 }
 

@@ -381,24 +381,8 @@ func cmdServe(args []string, stderr io.Writer) error {
 			time.Sleep(restartDrainDelay)
 		}
 
-		tearCtx, tearCancel := context.WithTimeout(context.Background(), 8*time.Second)
-		var wg sync.WaitGroup
-		if rt.jobMgr != nil {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				rt.jobMgr.CancelAllActiveAndQueued(tearCtx)
-			}()
-		}
-		if rt.recordings != nil {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				rt.recordings.StopAllActive(tearCtx)
-			}()
-		}
-		wg.Wait()
-		tearCancel()
+		// Pre-shutdown pass unblocks long-polling HTTP handlers (e.g. ReadLogs wait_ms).
+		teardownRuntime(rt, 8*time.Second)
 
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := srv.Shutdown(shutdownCtx); err != nil {
@@ -406,6 +390,10 @@ func cmdServe(args []string, stderr io.Writer) error {
 		}
 		cancel()
 		<-errCh
+
+		// Post-shutdown pass after all HTTP handlers have exited closes any TOCTOU
+		// window where an in-flight request started a job or recording before shutdown.
+		teardownRuntime(rt, 3*time.Second)
 
 		stopSignals()
 		stopKeepAwake()
@@ -415,6 +403,28 @@ func cmdServe(args []string, stderr io.Writer) error {
 		}
 		return nil
 	}
+}
+
+func teardownRuntime(rt daemonRuntime, timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	if rt.jobMgr != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rt.jobMgr.CancelAllActiveAndQueued(ctx)
+		}()
+	}
+	if rt.recordings != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rt.recordings.StopAllActive(ctx)
+		}()
+	}
+	wg.Wait()
 }
 
 func cmdInstallService(args []string, stdout, stderr io.Writer) error {

@@ -27,8 +27,17 @@ type recordedCall struct {
 }
 
 type mockRunner struct {
+	mu      sync.Mutex
 	calls   []recordedCall
 	handler func(call recordedCall) (stdout, stderr []byte, err error)
+}
+
+func (m *mockRunner) Calls() []recordedCall {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]recordedCall, len(m.calls))
+	copy(out, m.calls)
+	return out
 }
 
 func (m *mockRunner) Run(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
@@ -61,9 +70,12 @@ func (m *mockRunner) RunWithStdin(ctx context.Context, stdin io.Reader, extraEnv
 		stdin:    stdinText,
 		hasStdin: hasStdin,
 	}
+	m.mu.Lock()
 	m.calls = append(m.calls, call)
-	if m.handler != nil {
-		return m.handler(call)
+	handler := m.handler
+	m.mu.Unlock()
+	if handler != nil {
+		return handler(call)
 	}
 	return nil, nil, nil
 }
@@ -265,6 +277,9 @@ func TestHelperBuildCachesAtStablePathWithSHA256Sidecar(t *testing.T) {
 	if got := concSwiftc.Load(); got != 1 {
 		t.Fatalf("concurrent swiftc invocations = %d, want 1", got)
 	}
+	if gotCalls := len(concRunner.Calls()); gotCalls != 9 {
+		t.Fatalf("concurrent runner calls = %d, want 9 (1 swiftc + 8 helper status)", gotCalls)
+	}
 }
 
 func TestDesktopGuardsRejectScreenLockedAndMissingTCC(t *testing.T) {
@@ -296,8 +311,8 @@ func TestDesktopGuardsRejectScreenLockedAndMissingTCC(t *testing.T) {
 		if _, err := drv.Control(context.Background(), protocol.DesktopControlRequest{Action: "activate", BundleID: "com.example.App"}); !errors.Is(err, ErrScreenLocked) {
 			t.Fatalf("Control(activate) err = %v, want ErrScreenLocked", err)
 		}
-		if len(runner.calls) != 4 {
-			t.Fatalf("expected exactly 4 status calls and 0 capture/input calls, got %d", len(runner.calls))
+		if got := len(runner.Calls()); got != 4 {
+			t.Fatalf("expected exactly 4 status calls and 0 capture/input calls, got %d", got)
 		}
 	})
 
@@ -470,7 +485,7 @@ func TestDesktopWindowsScreenshotUITreeAndControlActions(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(got, pngStub) {
 			t.Fatalf("full screenshot = (%q, %v), want %q", got, err, pngStub)
 		}
-		if gotArgs := runner.calls[1].args; len(gotArgs) != 4 || gotArgs[0] != "-x" || gotArgs[1] != "-t" || gotArgs[2] != "png" {
+		if gotArgs := runner.Calls()[1].args; len(gotArgs) != 4 || gotArgs[0] != "-x" || gotArgs[1] != "-t" || gotArgs[2] != "png" {
 			t.Fatalf("full screenshot args = %v", gotArgs)
 		}
 
@@ -478,7 +493,7 @@ func TestDesktopWindowsScreenshotUITreeAndControlActions(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(gotWin, pngStub) {
 			t.Fatalf("window screenshot = (%q, %v)", gotWin, err)
 		}
-		if gotArgs := runner.calls[3].args; len(gotArgs) != 6 || !reflect.DeepEqual(gotArgs[:5], []string{"-x", "-t", "png", "-l", "42"}) {
+		if gotArgs := runner.Calls()[3].args; len(gotArgs) != 6 || !reflect.DeepEqual(gotArgs[:5], []string{"-x", "-t", "png", "-l", "42"}) {
 			t.Fatalf("window screenshot args = %v", gotArgs)
 		}
 
@@ -486,7 +501,7 @@ func TestDesktopWindowsScreenshotUITreeAndControlActions(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(gotDisp, pngStub) {
 			t.Fatalf("display screenshot = (%q, %v)", gotDisp, err)
 		}
-		if gotArgs := runner.calls[5].args; len(gotArgs) != 6 || !reflect.DeepEqual(gotArgs[:5], []string{"-x", "-t", "png", "-D", "2"}) {
+		if gotArgs := runner.Calls()[5].args; len(gotArgs) != 6 || !reflect.DeepEqual(gotArgs[:5], []string{"-x", "-t", "png", "-D", "2"}) {
 			t.Fatalf("display screenshot args = %v", gotArgs)
 		}
 
@@ -497,7 +512,7 @@ func TestDesktopWindowsScreenshotUITreeAndControlActions(t *testing.T) {
 		}
 
 		// Validation rejections should not invoke runner.
-		prevCalls := len(runner.calls)
+		prevCalls := len(runner.Calls())
 		if _, err := drv.Screenshot(context.Background(), -1, 0); err == nil {
 			t.Error("expected error for negative window_id")
 		}
@@ -507,8 +522,8 @@ func TestDesktopWindowsScreenshotUITreeAndControlActions(t *testing.T) {
 		if _, err := drv.Screenshot(context.Background(), 10, 1); err == nil {
 			t.Error("expected error when both window_id and display are set")
 		}
-		if len(runner.calls) != prevCalls {
-			t.Errorf("expected 0 runner calls on invalid Screenshot args, got %d", len(runner.calls)-prevCalls)
+		if got := len(runner.Calls()); got != prevCalls {
+			t.Errorf("expected 0 runner calls on invalid Screenshot args, got %d", got-prevCalls)
 		}
 	})
 
@@ -578,6 +593,15 @@ func TestDesktopWindowsScreenshotUITreeAndControlActions(t *testing.T) {
 		}
 		if _, err := drv.UITree(context.Background(), protocol.DesktopUITreeRequest{PID: -5}); err == nil {
 			t.Error("expected error for negative pid")
+		}
+		if overflow := int64(math.MaxInt32) + 1; int64(int(overflow)) == overflow {
+			prevCalls := len(runner.Calls())
+			if _, err := drv.UITree(context.Background(), protocol.DesktopUITreeRequest{PID: int(overflow)}); err == nil {
+				t.Error("expected error for pid > math.MaxInt32")
+			}
+			if len(runner.Calls()) != prevCalls {
+				t.Errorf("expected 0 runner calls on pid > math.MaxInt32")
+			}
 		}
 	})
 
@@ -662,7 +686,7 @@ func TestDesktopWindowsScreenshotUITreeAndControlActions(t *testing.T) {
 		}
 
 		// Invalid requests must fail without invoking the runner.
-		callsBeforeInvalid := len(runner.calls)
+		callsBeforeInvalid := len(runner.Calls())
 		invalidReqs := []struct {
 			name string
 			req  protocol.DesktopControlRequest
@@ -690,6 +714,18 @@ func TestDesktopWindowsScreenshotUITreeAndControlActions(t *testing.T) {
 			{"hotkey two primary keys", protocol.DesktopControlRequest{Action: "hotkey", Keys: []string{"cmd", "a", "b"}}},
 			{"hotkey unknown key", protocol.DesktopControlRequest{Action: "hotkey", Keys: []string{"cmd", "nonexistent_key"}}},
 		}
+		if overflow := int64(math.MaxInt32) + 1; int64(int(overflow)) == overflow {
+			invalidReqs = append(invalidReqs,
+				struct {
+					name string
+					req  protocol.DesktopControlRequest
+				}{"activate pid overflow", protocol.DesktopControlRequest{Action: "activate", PID: int(overflow)}},
+				struct {
+					name string
+					req  protocol.DesktopControlRequest
+				}{"quit pid overflow", protocol.DesktopControlRequest{Action: "quit", PID: int(overflow)}},
+			)
+		}
 
 		for _, tc := range invalidReqs {
 			t.Run(tc.name, func(t *testing.T) {
@@ -698,8 +734,8 @@ func TestDesktopWindowsScreenshotUITreeAndControlActions(t *testing.T) {
 				}
 			})
 		}
-		if len(runner.calls) != callsBeforeInvalid {
-			t.Errorf("expected 0 runner calls for invalid requests, got %d", len(runner.calls)-callsBeforeInvalid)
+		if len(runner.Calls()) != callsBeforeInvalid {
+			t.Errorf("expected 0 runner calls for invalid requests, got %d", len(runner.Calls())-callsBeforeInvalid)
 		}
 	})
 

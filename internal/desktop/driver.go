@@ -227,8 +227,8 @@ func (d *ExecDriver) Screenshot(ctx context.Context, windowID, display int) ([]b
 // UITree verifies the desktop is unlocked and Accessibility TCC is granted, resolves PID if omitted
 // via Windows lookup, clamps depth/node limits, and returns the bounded Accessibility UI tree.
 func (d *ExecDriver) UITree(ctx context.Context, req protocol.DesktopUITreeRequest) (protocol.DesktopUITreeResponse, error) {
-	if req.PID < 0 {
-		return protocol.DesktopUITreeResponse{}, errors.New("desktop: pid must not be negative")
+	if err := validatePID(req.PID); err != nil {
+		return protocol.DesktopUITreeResponse{}, err
 	}
 	if strings.ContainsRune(req.BundleID, 0) || strings.ContainsRune(req.AppName, 0) {
 		return protocol.DesktopUITreeResponse{}, errors.New("desktop: target identifier contains NUL byte")
@@ -451,8 +451,8 @@ func validateControlRequest(req protocol.DesktopControlRequest) (subcommand stri
 
 	switch normalized.Action {
 	case "activate", "quit":
-		if normalized.PID < 0 {
-			return "", protocol.DesktopControlRequest{}, false, errors.New("desktop: pid must not be negative")
+		if err := validatePID(normalized.PID); err != nil {
+			return "", protocol.DesktopControlRequest{}, false, err
 		}
 		if err := validateTargetText(normalized.BundleID, "bundle_id"); err != nil {
 			return "", protocol.DesktopControlRequest{}, false, err
@@ -595,6 +595,13 @@ func validateAndNormalizeHotkey(keys []string) ([]string, error) {
 		return nil, errors.New("desktop: hotkey requires one non-modifier key")
 	}
 	return out, nil
+}
+
+func validatePID(pid int) error {
+	if pid < 0 || pid > math.MaxInt32 {
+		return fmt.Errorf("desktop: pid must be between 0 and %d", math.MaxInt32)
+	}
+	return nil
 }
 
 func validateTargetText(val, field string) error {

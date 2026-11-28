@@ -183,11 +183,11 @@ func handleWindows() throws {
             ?? ((info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? true)
 
         var bundleID: String?
-        if pid > 0 {
+        if let validPID = asValidPID(pid) {
             if let cached = bundleCache[pid] {
                 bundleID = cached
             } else {
-                let resolved = NSRunningApplication(processIdentifier: pid_t(pid))?.bundleIdentifier
+                let resolved = NSRunningApplication(processIdentifier: validPID)?.bundleIdentifier
                 bundleCache[pid] = resolved
                 bundleID = resolved
             }
@@ -221,9 +221,16 @@ func handleWindows() throws {
     try writeJSON(windows)
 }
 
+func asValidPID(_ raw: Int?) -> pid_t? {
+    guard let p = raw, p > 0, p <= Int(Int32.max) else {
+        return nil
+    }
+    return pid_t(p)
+}
+
 func resolveRunningApp(pid: Int?, bundleID: String?, appName: String?) -> NSRunningApplication? {
-    if let p = pid, p > 0 {
-        return NSRunningApplication(processIdentifier: pid_t(p))
+    if let validPID = asValidPID(pid) {
+        return NSRunningApplication(processIdentifier: validPID)
     }
     if let bid = bundleID, !bid.isEmpty {
         if let match = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first {
@@ -418,25 +425,29 @@ func clamp(_ value: Int, min minVal: Int, max maxVal: Int) -> Int {
 func handleUITree(args: [String]) throws {
     let req = try decodePayload(UITreeRequest.self, args: args)
 
-    var targetPID = req.pid ?? 0
+    var targetPID = 0
     var runningApp: NSRunningApplication?
-    if targetPID > 0 {
-        runningApp = NSRunningApplication(processIdentifier: pid_t(targetPID))
+    if let rawPID = req.pid, rawPID != 0 {
+        guard let validPID = asValidPID(rawPID) else {
+            throw HelperError.usage("pid must be between 1 and \(Int32.max)")
+        }
+        targetPID = Int(validPID)
+        runningApp = NSRunningApplication(processIdentifier: validPID)
     } else {
-        runningApp = resolveRunningApp(pid: req.pid, bundleID: req.bundle_id, appName: req.app_name)
+        runningApp = resolveRunningApp(pid: nil, bundleID: req.bundle_id, appName: req.app_name)
         if let app = runningApp {
             targetPID = Int(app.processIdentifier)
         }
     }
 
-    guard targetPID > 0 && targetPID <= Int(Int32.max) else {
+    guard let finalPID = asValidPID(targetPID) else {
         throw HelperError.runtime("could not resolve valid target pid for ui-tree")
     }
 
     let maxDepth = clamp(req.max_depth ?? 6, min: 1, max: 12)
     let maxNodes = clamp(req.max_nodes ?? 200, min: 1, max: 500)
 
-    let appElem = AXUIElementCreateApplication(pid_t(targetPID))
+    let appElem = AXUIElementCreateApplication(finalPID)
     var rootRoleRef: CFTypeRef?
     let rootErr = AXUIElementCopyAttributeValue(appElem, kAXRoleAttribute as CFString, &rootRoleRef)
     if rootErr == .apiDisabled {
@@ -472,6 +483,9 @@ func handleApp(args: [String]) throws {
     let req = try decodePayload(AppRequest.self, args: args)
     switch req.action {
     case "activate":
+        if let rawPID = req.pid, rawPID != 0, asValidPID(rawPID) == nil {
+            throw HelperError.usage("pid must be between 1 and \(Int32.max)")
+        }
         guard let app = resolveRunningApp(pid: req.pid, bundleID: req.bundle_id, appName: req.app_name) else {
             throw HelperError.runtime("no running application matched activate target")
         }
@@ -521,8 +535,11 @@ func handleApp(args: [String]) throws {
 
     case "quit":
         var targets: [NSRunningApplication] = []
-        if let p = req.pid, p > 0 {
-            if let app = NSRunningApplication(processIdentifier: pid_t(p)) {
+        if let rawPID = req.pid, rawPID != 0 {
+            guard let validPID = asValidPID(rawPID) else {
+                throw HelperError.usage("pid must be between 1 and \(Int32.max)")
+            }
+            if let app = NSRunningApplication(processIdentifier: validPID) {
                 targets = [app]
             }
         } else if let bid = req.bundle_id, !bid.isEmpty {

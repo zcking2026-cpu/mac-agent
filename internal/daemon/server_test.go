@@ -756,3 +756,112 @@ func TestSimulatorLifecycleRoutesAndSysInfoProbe(t *testing.T) {
 		t.Fatalf("unexpected collected sysinfo: %+v", collected)
 	}
 }
+
+func TestInstallLaunchAgentUpgradeSequence(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		if _, err := InstallLaunchAgent("/tmp/mac-agentd", "/tmp/daemon.json", "/tmp/logs"); err == nil {
+			t.Fatalf("expected InstallLaunchAgent to fail on %s", runtime.GOOS)
+		}
+	}
+
+	tmpDir := t.TempDir()
+	plistPath := filepath.Join(tmpDir, "Library", "LaunchAgents", LaunchAgentLabel+".plist")
+	logDir := filepath.Join(tmpDir, "logs")
+	binPath := "/Users/dev/.local/bin/mac-agentd"
+	configPath := "/Users/dev/.config/mac-agent/daemon.json"
+	domain := "gui/501"
+	serviceTarget := domain + "/" + LaunchAgentLabel
+
+	var calls []string
+	var sleeps []time.Duration
+	printCalls := 0
+	ops := launchctlOps{
+		pollInterval: 50 * time.Millisecond,
+		bootoutWait:  3 * time.Second,
+		sleep: func(d time.Duration) {
+			sleeps = append(sleeps, d)
+		},
+		run: func(args ...string) ([]byte, error) {
+			calls = append(calls, strings.Join(args, " "))
+			if len(args) >= 2 && args[0] == "print" {
+				printCalls++
+				if printCalls <= 2 {
+					return []byte("state = waiting for teardown"), nil
+				}
+				return []byte("Could not find service"), errors.New("exit status 113")
+			}
+			return nil, nil
+		},
+	}
+
+	gotPath, err := installLaunchAgentAt(plistPath, binPath, configPath, logDir, domain, ops)
+	if err != nil {
+		t.Fatalf("installLaunchAgentAt failed: %v", err)
+	}
+	if gotPath != plistPath {
+		t.Fatalf("gotPath = %q, want %q", gotPath, plistPath)
+	}
+	if _, statErr := os.Stat(plistPath); statErr != nil {
+		t.Fatalf("plist not written at %q: %v", plistPath, statErr)
+	}
+
+	wantCalls := []string{
+		"bootout " + serviceTarget,
+		"unload " + plistPath,
+		"print " + serviceTarget,
+		"print " + serviceTarget,
+		"print " + serviceTarget,
+		"enable " + serviceTarget,
+		"bootstrap " + domain + " " + plistPath,
+		"kickstart -k " + serviceTarget,
+	}
+	if len(calls) != len(wantCalls) {
+		t.Fatalf("launchctl call count = %d, want %d\ngot:  %v\nwant: %v", len(calls), len(wantCalls), calls, wantCalls)
+	}
+	for i := range wantCalls {
+		if calls[i] != wantCalls[i] {
+			t.Fatalf("launchctl call[%d] = %q, want %q (all=%v)", i, calls[i], wantCalls[i], calls)
+		}
+	}
+	if len(sleeps) != 2 || sleeps[0] != 50*time.Millisecond || sleeps[1] != 50*time.Millisecond {
+		t.Fatalf("unexpected poll sleeps = %v, want [50ms 50ms]", sleeps)
+	}
+
+	// Verify bootstrap failure falls back cleanly to load -w while preserving enable/poll order.
+	var fbCalls []string
+	fbOps := launchctlOps{
+		pollInterval: 10 * time.Millisecond,
+		bootoutWait:  50 * time.Millisecond,
+		sleep:        func(time.Duration) {},
+		run: func(args ...string) ([]byte, error) {
+			fbCalls = append(fbCalls, strings.Join(args, " "))
+			if len(args) > 0 && args[0] == "print" {
+				return nil, errors.New("not loaded")
+			}
+			if len(args) > 0 && args[0] == "bootstrap" {
+				return []byte("Bootstrap failed: 5"), errors.New("exit status 5")
+			}
+			return nil, nil
+		},
+	}
+	if _, err := installLaunchAgentAt(plistPath, binPath, configPath, logDir, domain, fbOps); err != nil {
+		t.Fatalf("fallback installLaunchAgentAt failed: %v", err)
+	}
+	wantFBCalls := []string{
+		"bootout " + serviceTarget,
+		"unload " + plistPath,
+		"print " + serviceTarget,
+		"enable " + serviceTarget,
+		"bootstrap " + domain + " " + plistPath,
+		"load -w " + plistPath,
+		"kickstart -k " + serviceTarget,
+	}
+	if len(fbCalls) != len(wantFBCalls) {
+		t.Fatalf("fallback calls = %v, want %v", fbCalls, wantFBCalls)
+	}
+	for i := range wantFBCalls {
+		if fbCalls[i] != wantFBCalls[i] {
+			t.Fatalf("fallback call[%d] = %q, want %q", i, fbCalls[i], wantFBCalls[i])
+		}
+	}
+}

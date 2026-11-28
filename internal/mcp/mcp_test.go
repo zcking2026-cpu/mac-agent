@@ -415,6 +415,47 @@ func TestMCPWorkspacePathRequiredOnWorkspaceTools(t *testing.T) {
 	}
 }
 
+func TestMCPRelativeWorkspacePathRejected(t *testing.T) {
+	h := newMCPHarness(t)
+
+	for _, relWS := range []string{".", "rel/dir"} {
+		cases := []struct {
+			name string
+			args map[string]any
+		}{
+			{"mac_sync", map[string]any{"workspace_path": relWS}},
+			{"mac_exec", map[string]any{"workspace_path": relWS, "command": "echo hi"}},
+			{"mac_exec_with_id", map[string]any{"workspace_path": relWS, "workspace_id": "app-1234abcd", "command": "echo hi"}},
+			{"mac_artifacts_list", map[string]any{"workspace_path": relWS, "action": "list"}},
+			{"mac_artifacts_pull", map[string]any{"workspace_path": relWS, "action": "pull", "remote_path": "out.dmg", "save_to": "out.dmg"}},
+			{"mac_sim_run_app", map[string]any{"workspace_path": relWS, "bundle_id": "com.example.App", "app_path": "DerivedData/MyApp.app"}},
+			{"mac_sim_run_ws_only", map[string]any{"workspace_path": relWS, "bundle_id": "com.example.App"}},
+			{"mac_sim_screenshot_save", map[string]any{"workspace_path": relWS, "save_to": "screen.png"}},
+			{"mac_sim_screenshot_ws_only", map[string]any{"workspace_path": relWS}},
+		}
+		for i, tc := range cases {
+			toolName := tc.name
+			switch toolName {
+			case "mac_exec_with_id":
+				toolName = "mac_exec"
+			case "mac_artifacts_list", "mac_artifacts_pull":
+				toolName = "mac_artifacts"
+			case "mac_sim_run_app", "mac_sim_run_ws_only":
+				toolName = "mac_sim_run"
+			case "mac_sim_screenshot_save", "mac_sim_screenshot_ws_only":
+				toolName = "mac_sim_screenshot"
+			}
+			res := callToolJSON(t, h.srv, 100+i, toolName, tc.args)
+			if !res.IsError {
+				t.Fatalf("%s (%s) with relative workspace_path=%q should return isError=true, got %+v", tc.name, toolName, relWS, res)
+			}
+			if len(res.Content) == 0 || !strings.Contains(strings.ToLower(res.Content[0].Text), "absolute") {
+				t.Fatalf("%s (%s) error should mention absolute path, got %+v", tc.name, toolName, res)
+			}
+		}
+	}
+}
+
 func TestMCPSimScreenshotReturnsBase64ImageAndHonorsSaveToGuard(t *testing.T) {
 	h := newMCPHarness(t)
 	winWS := filepath.Join(t.TempDir(), "iOSApp")

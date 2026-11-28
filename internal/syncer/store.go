@@ -142,6 +142,7 @@ func (s *Store) Plan(workspaceID string, req protocol.SyncPlanRequest) (protocol
 	uploadList := make([]string, 0)
 	uploadSet := make(map[string]struct{})
 	confirmedUnchanged := make(map[string]TrackedEntry)
+	confirmedInfos := make(map[string]fs.FileInfo)
 	unchangedCount := 0
 
 	for relPath, f := range incomingEntries {
@@ -149,13 +150,14 @@ func (s *Store) Plan(workspaceID string, req protocol.SyncPlanRequest) (protocol
 		if err != nil {
 			return protocol.SyncPlanResponse{}, err
 		}
-		unchanged, confirmed, err := s.compareWithDisk(targetPath, f, state.TrackedFiles[relPath])
+		unchanged, confirmed, diskInfo, err := s.compareWithDisk(targetPath, f, state.TrackedFiles[relPath])
 		if err != nil {
 			return protocol.SyncPlanResponse{}, err
 		}
 		if unchanged {
 			unchangedCount++
 			confirmedUnchanged[relPath] = confirmed
+			confirmedInfos[relPath] = diskInfo
 			continue
 		}
 		uploadList = append(uploadList, relPath)
@@ -163,6 +165,7 @@ func (s *Store) Plan(workspaceID string, req protocol.SyncPlanRequest) (protocol
 	}
 
 	deleteSet := make(map[string]struct{})
+	deleteInfos := make([]fs.FileInfo, 0)
 	deleteStale := req.ShouldDeleteStale()
 	if deleteStale {
 		for relPath := range state.TrackedFiles {
@@ -179,13 +182,41 @@ func (s *Store) Plan(workspaceID string, req protocol.SyncPlanRequest) (protocol
 			info, err := os.Lstat(targetPath)
 			if err == nil && !info.IsDir() && info.Mode()&fs.ModeSymlink == 0 {
 				deleteSet[relPath] = struct{}{}
+				deleteInfos = append(deleteInfos, info)
 			}
 		}
 	}
 
 	if req.DeleteUntracked {
-		if err := collectUntrackedDeletes(wsDir, matcher, incomingEntries, deleteSet); err != nil {
+		if err := collectUntrackedDeletes(wsDir, matcher, incomingEntries, deleteSet, &deleteInfos); err != nil {
 			return protocol.SyncPlanResponse{}, err
+		}
+	}
+
+	// Never treat an incoming path as unchanged if it case-collides with an entry in
+	// deleteSet (e.g. Foo.swift -> foo.swift on Windows NTFS / macOS case-insensitive APFS);
+	// otherwise Apply would delete the existing on-disk file and leave the new case missing.
+	if len(deleteSet) > 0 && len(confirmedUnchanged) > 0 {
+		lowerDeletes := make(map[string]struct{}, len(deleteSet))
+		for delRel := range deleteSet {
+			lowerDeletes[strings.ToLower(delRel)] = struct{}{}
+		}
+		for relPath, inInfo := range confirmedInfos {
+			_, collides := lowerDeletes[strings.ToLower(relPath)]
+			if !collides && inInfo != nil {
+				for _, delInfo := range deleteInfos {
+					if os.SameFile(inInfo, delInfo) {
+						collides = true
+						break
+					}
+				}
+			}
+			if collides {
+				delete(confirmedUnchanged, relPath)
+				unchangedCount--
+				uploadList = append(uploadList, relPath)
+				uploadSet[relPath] = struct{}{}
+			}
 		}
 	}
 
@@ -274,7 +305,7 @@ func (s *Store) Apply(workspaceID, planID string, tarGzReader io.Reader) (protoc
 	}
 
 	matcher := ignore.NewMatcherFromRules(plan.rules)
-	deletedCount, remainingDeletes, err := deleteShadowingPaths(wsDir, canonWsDir, plan.deletePaths, staged, matcher)
+	deletedCount, remainingDeletes, err := deletePreCommitPaths(wsDir, canonWsDir, plan.deletePaths, staged, matcher)
 	if err != nil {
 		return protocol.SyncApplyResult{}, err
 	}
@@ -308,29 +339,29 @@ func (s *Store) Apply(workspaceID, planID string, tarGzReader io.Reader) (protoc
 	}, nil
 }
 
-func (s *Store) compareWithDisk(targetPath string, incoming protocol.FileEntry, tracked TrackedEntry) (bool, TrackedEntry, error) {
+func (s *Store) compareWithDisk(targetPath string, incoming protocol.FileEntry, tracked TrackedEntry) (bool, TrackedEntry, fs.FileInfo, error) {
 	info, err := os.Lstat(targetPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) || isNotDirErr(err) {
-			return false, TrackedEntry{}, nil
+			return false, TrackedEntry{}, nil, nil
 		}
-		return false, TrackedEntry{}, fmt.Errorf("lstat %q: %w", targetPath, err)
+		return false, TrackedEntry{}, nil, fmt.Errorf("lstat %q: %w", targetPath, err)
 	}
 	if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return false, TrackedEntry{}, nil
+		return false, TrackedEntry{}, nil, nil
 	}
 	if info.Size() != incoming.Size {
-		return false, TrackedEntry{}, nil
+		return false, TrackedEntry{}, nil, nil
 	}
 
 	hasTracked := tracked.SHA256 != ""
 	if hasTracked && tracked.Executable != incoming.Executable {
-		return false, TrackedEntry{}, nil
+		return false, TrackedEntry{}, nil, nil
 	}
 	if runtime.GOOS != "windows" {
 		diskExec := (info.Mode().Perm() & 0o111) != 0
 		if diskExec != incoming.Executable {
-			return false, TrackedEntry{}, nil
+			return false, TrackedEntry{}, nil, nil
 		}
 	}
 
@@ -342,12 +373,12 @@ func (s *Store) compareWithDisk(targetPath string, incoming protocol.FileEntry, 
 		var err error
 		diskSHA256, err = hashFileSHA256(targetPath)
 		if err != nil {
-			return false, TrackedEntry{}, err
+			return false, TrackedEntry{}, nil, err
 		}
 	}
 
 	if diskSHA256 != incoming.SHA256 {
-		return false, TrackedEntry{}, nil
+		return false, TrackedEntry{}, nil, nil
 	}
 
 	return true, TrackedEntry{
@@ -355,7 +386,7 @@ func (s *Store) compareWithDisk(targetPath string, incoming protocol.FileEntry, 
 		ModTimeNs:  modNs,
 		SHA256:     diskSHA256,
 		Executable: incoming.Executable,
-	}, nil
+	}, info, nil
 }
 
 func collectUntrackedDeletes(
@@ -363,6 +394,7 @@ func collectUntrackedDeletes(
 	matcher *ignore.Matcher,
 	incomingEntries map[string]protocol.FileEntry,
 	deleteSet map[string]struct{},
+	deleteInfos *[]fs.FileInfo,
 ) error {
 	info, err := os.Stat(wsDir)
 	if err != nil {
@@ -404,6 +436,11 @@ func collectUntrackedDeletes(
 		}
 		if _, keep := incomingEntries[relPOSIX]; !keep {
 			deleteSet[relPOSIX] = struct{}{}
+			if deleteInfos != nil {
+				if fi, ierr := d.Info(); ierr == nil {
+					*deleteInfos = append(*deleteInfos, fi)
+				}
+			}
 		}
 		return nil
 	})
@@ -573,25 +610,53 @@ func commitStagedFile(wsDir string, sf stagedFile) error {
 	return nil
 }
 
-// deleteShadowingPaths removes approved delete targets that are path prefixes of an incoming
-// upload (e.g. replacing a file "foo" with "foo/bar.txt") prior to MkdirAll during commit.
-func deleteShadowingPaths(
+// deletePreCommitPaths removes approved delete targets prior to commitStagedFile when they
+// either shadow an incoming path prefix (e.g. replacing a file "foo" with "foo/bar.txt") or
+// case-collide with a staged upload (e.g. "Foo.swift" -> "foo.swift" on NTFS/APFS) so the
+// old-cased directory entry is removed before the new file is created.
+func deletePreCommitPaths(
 	wsDir, canonWsDir string,
 	deletePaths []string,
 	staged []stagedFile,
 	matcher *ignore.Matcher,
 ) (deleted int, remaining []string, err error) {
+	stagedLower := make(map[string]struct{}, len(staged))
+	stagedInfos := make([]fs.FileInfo, 0, len(staged))
+	for _, sf := range staged {
+		stagedLower[strings.ToLower(sf.relPath)] = struct{}{}
+		if fi, lerr := os.Lstat(sf.targetPath); lerr == nil {
+			stagedInfos = append(stagedInfos, fi)
+		}
+	}
+
 	remaining = make([]string, 0, len(deletePaths))
 	for _, delRel := range deletePaths {
-		shadows := false
+		preCommit := false
 		prefix := delRel + "/"
+		lowerPrefix := strings.ToLower(delRel) + "/"
 		for _, sf := range staged {
-			if strings.HasPrefix(sf.relPath, prefix) {
-				shadows = true
+			if strings.HasPrefix(sf.relPath, prefix) || strings.HasPrefix(strings.ToLower(sf.relPath), lowerPrefix) {
+				preCommit = true
 				break
 			}
 		}
-		if !shadows {
+		if !preCommit {
+			if _, matchLower := stagedLower[strings.ToLower(delRel)]; matchLower {
+				preCommit = true
+			} else if len(stagedInfos) > 0 {
+				if delTarget, rerr := resolveWorkspaceTarget(wsDir, delRel, false, nil); rerr == nil {
+					if delInfo, lerr := os.Lstat(delTarget); lerr == nil {
+						for _, sfInfo := range stagedInfos {
+							if os.SameFile(delInfo, sfInfo) {
+								preCommit = true
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+		if !preCommit {
 			remaining = append(remaining, delRel)
 			continue
 		}
@@ -862,7 +927,7 @@ func resolveWorkspaceTarget(wsDir, relPOSIX string, requireDeleteForFileAncestor
 			if !info.Mode().IsRegular() {
 				return "", fmt.Errorf("non-regular ancestor %q blocks %q", prefix, relPOSIX)
 			}
-			if requireDeleteForFileAncestor && !containsString(deletePaths, prefix) {
+			if requireDeleteForFileAncestor && !isDeletePathMatch(wsDir, deletePaths, prefix, info) {
 				return "", fmt.Errorf("existing file %q blocks directory path %q", prefix, relPOSIX)
 			}
 			prefixTarget, perr := security.ResolveContainedPath(wsDir, prefix)
@@ -880,10 +945,20 @@ func resolveWorkspaceTarget(wsDir, relPOSIX string, requireDeleteForFileAncestor
 	return resolved, nil
 }
 
-func containsString(items []string, target string) bool {
-	for _, it := range items {
-		if it == target {
+func isDeletePathMatch(wsDir string, deletePaths []string, prefix string, prefixInfo fs.FileInfo) bool {
+	for _, it := range deletePaths {
+		if it == prefix {
 			return true
+		}
+	}
+	if prefixInfo == nil {
+		return false
+	}
+	for _, it := range deletePaths {
+		if strings.EqualFold(it, prefix) {
+			if itInfo, err := os.Lstat(filepath.Join(wsDir, filepath.FromSlash(it))); err == nil && os.SameFile(prefixInfo, itInfo) {
+				return true
+			}
 		}
 	}
 	return false

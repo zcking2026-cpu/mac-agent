@@ -482,11 +482,13 @@ func (m *Manager) readLogsAttempt(
 		if readErr != nil {
 			return protocol.JobLogsResponse{}, nil, false, false, false, readErr
 		}
-		if limit > 0 && int64(len(rawTail)) > int64(limit) {
-			rawTail = rawTail[:limit]
-			rawTail = trimIncompleteUTF8Tail(rawTail, limit >= utf8.UTFMax)
-		} else if !finished {
-			rawTail = trimIncompleteUTF8Tail(rawTail, limit == 0 || limit >= utf8.UTFMax)
+		if limit > 0 && len(rawTail) > limit {
+			excess := len(rawTail) - limit
+			rawTail = trimIncompleteUTF8Head(rawTail[excess:])
+			startOff = total - int64(len(rawTail))
+		}
+		if !finished {
+			rawTail = trimIncompleteUTF8Tail(rawTail, true)
 		}
 		nextOff := startOff + int64(len(rawTail))
 		return protocol.JobLogsResponse{

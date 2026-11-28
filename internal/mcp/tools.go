@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 
 	"github.com/mac-agent/mac-agent/internal/client"
@@ -99,10 +100,11 @@ func registerSyncTool(srv *Server, cli *client.Client) {
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return toolErrorResult("invalid arguments: " + err.Error()), nil
 		}
-		if strings.TrimSpace(args.WorkspacePath) == "" {
-			return toolErrorResult("workspace_path is required"), nil
+		wsPath, err := validateAbsWorkspacePath(args.WorkspacePath)
+		if err != nil {
+			return toolErrorResult(err.Error()), nil
 		}
-		res, err := cli.SyncWorkspace(ctx, args.WorkspacePath, client.SyncOptions{
+		res, err := cli.SyncWorkspace(ctx, wsPath, client.SyncOptions{
 			WorkspaceID:     args.WorkspaceID,
 			IncludeGit:      args.IncludeGit,
 			DeleteStale:     args.DeleteStale,
@@ -416,12 +418,13 @@ func registerSimRunTool(srv *Server, cli *client.Client) {
 		hasAppPath := strings.TrimSpace(args.AppPath) != ""
 		var wsID string
 		if hasAppPath {
-			if strings.TrimSpace(args.WorkspacePath) == "" {
-				return toolErrorResult("workspace_path is required when app_path is provided"), nil
-			}
 			var err error
 			wsID, err = requireWorkspaceID(args.WorkspacePath, args.WorkspaceID)
 			if err != nil {
+				return toolErrorResult(err.Error()), nil
+			}
+		} else if strings.TrimSpace(args.WorkspacePath) != "" {
+			if _, err := validateAbsWorkspacePath(args.WorkspacePath); err != nil {
 				return toolErrorResult(err.Error()), nil
 			}
 		}
@@ -564,11 +567,16 @@ func registerSimScreenshotTool(srv *Server, cli *client.Client) {
 		if udid == "" {
 			udid = "booted"
 		}
-		if strings.TrimSpace(args.SaveTo) != "" && strings.TrimSpace(args.WorkspacePath) == "" {
-			return toolErrorResult("workspace_path is required when save_to is provided"), nil
+		var wsPath string
+		if strings.TrimSpace(args.SaveTo) != "" || strings.TrimSpace(args.WorkspacePath) != "" {
+			var err error
+			wsPath, err = validateAbsWorkspacePath(args.WorkspacePath)
+			if err != nil {
+				return toolErrorResult(err.Error()), nil
+			}
 		}
 
-		pngBytes, savedPath, err := cli.SimScreenshot(ctx, udid, args.SaveTo, args.WorkspacePath, args.Overwrite)
+		pngBytes, savedPath, err := cli.SimScreenshot(ctx, udid, args.SaveTo, wsPath, args.Overwrite)
 		if err != nil {
 			return CallToolResult{}, err
 		}
@@ -667,9 +675,21 @@ func selectDefaultSimulator(devices []protocol.SimulatorDevice) (protocol.Simula
 	return available[0], nil
 }
 
-func requireWorkspaceID(workspacePath, workspaceID string) (string, error) {
-	if strings.TrimSpace(workspacePath) == "" {
+func validateAbsWorkspacePath(workspacePath string) (string, error) {
+	trimmed := strings.TrimSpace(workspacePath)
+	if trimmed == "" {
 		return "", errors.New("workspace_path is required")
+	}
+	if !filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("workspace_path %q must be an absolute path", workspacePath)
+	}
+	return trimmed, nil
+}
+
+func requireWorkspaceID(workspacePath, workspaceID string) (string, error) {
+	wsPath, err := validateAbsWorkspacePath(workspacePath)
+	if err != nil {
+		return "", err
 	}
 	wsID := strings.TrimSpace(workspaceID)
 	if wsID != "" {
@@ -678,7 +698,7 @@ func requireWorkspaceID(workspacePath, workspaceID string) (string, error) {
 		}
 		return wsID, nil
 	}
-	return security.DeriveWorkspaceID(workspacePath), nil
+	return security.DeriveWorkspaceID(wsPath), nil
 }
 
 func jsonResult(v any) (CallToolResult, error) {

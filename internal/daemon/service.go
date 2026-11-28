@@ -80,6 +80,24 @@ func xmlEscape(s string) string {
 	return buf.String()
 }
 
+type launchctlOps struct {
+	run          func(args ...string) ([]byte, error)
+	pollInterval time.Duration
+	bootoutWait  time.Duration
+	sleep        func(time.Duration)
+}
+
+func defaultLaunchctlOps() launchctlOps {
+	return launchctlOps{
+		run: func(args ...string) ([]byte, error) {
+			return exec.Command("launchctl", args...).CombinedOutput()
+		},
+		pollInterval: 50 * time.Millisecond,
+		bootoutWait:  3 * time.Second,
+		sleep:        time.Sleep,
+	}
+}
+
 // InstallLaunchAgent writes ~/Library/LaunchAgents/com.macagent.daemon.plist and
 // registers it with launchctl under the current user's GUI domain.
 func InstallLaunchAgent(binPath, configPath, logDir string) (string, error) {
@@ -90,6 +108,11 @@ func InstallLaunchAgent(binPath, configPath, logDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	domain := fmt.Sprintf("gui/%d", os.Getuid())
+	return installLaunchAgentAt(plistPath, binPath, configPath, logDir, domain, defaultLaunchctlOps())
+}
+
+func installLaunchAgentAt(plistPath, binPath, configPath, logDir, domain string, ops launchctlOps) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
 		return "", fmt.Errorf("create LaunchAgents dir: %w", err)
 	}
@@ -104,21 +127,46 @@ func InstallLaunchAgent(binPath, configPath, logDir string) (string, error) {
 		return "", fmt.Errorf("write plist %q: %w", plistPath, err)
 	}
 
-	domain := fmt.Sprintf("gui/%d", os.Getuid())
 	serviceTarget := domain + "/" + LaunchAgentLabel
 
-	// Best-effort unload of any existing instance before bootstrapping the updated plist.
-	_ = exec.Command("launchctl", "bootout", serviceTarget).Run()
-	_ = exec.Command("launchctl", "unload", plistPath).Run()
+	// Best-effort unload of any existing instance, then wait for async launchd teardown
+	// to finish and ensure the service is enabled before bootstrapping the updated plist.
+	_, _ = ops.run("bootout", serviceTarget)
+	_, _ = ops.run("unload", plistPath)
+	waitForLaunchdUnload(ops, serviceTarget)
+	_, _ = ops.run("enable", serviceTarget)
 
-	if out, err := exec.Command("launchctl", "bootstrap", domain, plistPath).CombinedOutput(); err != nil {
-		if loadOut, loadErr := exec.Command("launchctl", "load", "-w", plistPath).CombinedOutput(); loadErr != nil {
+	if out, err := ops.run("bootstrap", domain, plistPath); err != nil {
+		if loadOut, loadErr := ops.run("load", "-w", plistPath); loadErr != nil {
 			return "", fmt.Errorf("launchctl bootstrap failed (%v: %s); fallback load failed (%v: %s)",
 				err, strings.TrimSpace(string(out)), loadErr, strings.TrimSpace(string(loadOut)))
 		}
 	}
-	_ = exec.Command("launchctl", "kickstart", "-k", serviceTarget).Run()
+	_, _ = ops.run("kickstart", "-k", serviceTarget)
 	return plistPath, nil
+}
+
+func waitForLaunchdUnload(ops launchctlOps, serviceTarget string) {
+	interval := ops.pollInterval
+	if interval <= 0 {
+		interval = 50 * time.Millisecond
+	}
+	maxPolls := 1
+	if ops.bootoutWait > 0 {
+		maxPolls = int(ops.bootoutWait/interval) + 1
+	}
+	sleepFn := ops.sleep
+	if sleepFn == nil {
+		sleepFn = time.Sleep
+	}
+	for i := 0; i < maxPolls; i++ {
+		if _, err := ops.run("print", serviceTarget); err != nil {
+			return
+		}
+		if i+1 < maxPolls {
+			sleepFn(interval)
+		}
+	}
 }
 
 // UninstallLaunchAgent unloads and deletes ~/Library/LaunchAgents/com.macagent.daemon.plist.

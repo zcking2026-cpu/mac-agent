@@ -532,3 +532,31 @@ func TestClientJobLifecycleAndSimulatorMethods(t *testing.T) {
 		t.Fatalf("expected client.New to configure TLS fingerprint pinning transport")
 	}
 }
+
+func TestClientRejectsRelativeWorkspacePath(t *testing.T) {
+	h := newTestHarness(t)
+	ctx := context.Background()
+
+	winWS := filepath.Join(t.TempDir(), "AbsApp")
+	if err := os.MkdirAll(winWS, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	wsID := security.DeriveWorkspaceID(winWS)
+
+	for _, relWS := range []string{".", "rel/dir", "subdir"} {
+		if _, err := h.client.SyncWorkspace(ctx, relWS, SyncOptions{}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "absolute") {
+			t.Fatalf("SyncWorkspace(%q) err = %v, want absolute-path error", relWS, err)
+		}
+		if _, err := h.client.SyncWorkspace(ctx, relWS, SyncOptions{WorkspaceID: wsID}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "absolute") {
+			t.Fatalf("SyncWorkspace(%q, explicit workspace_id) err = %v, want absolute-path error", relWS, err)
+		}
+		dest := filepath.Join(winWS, "out.dmg")
+		if _, err := h.client.PullArtifact(ctx, wsID, "out.dmg", "auto", dest, relWS, false); err == nil || !strings.Contains(strings.ToLower(err.Error()), "absolute") {
+			t.Fatalf("PullArtifact(..., workspacePath=%q) err = %v, want absolute-path error", relWS, err)
+		}
+		shotDest := filepath.Join(winWS, "shot.png")
+		if _, _, err := h.client.SimScreenshot(ctx, "booted", shotDest, relWS, false); err == nil || !strings.Contains(strings.ToLower(err.Error()), "absolute") {
+			t.Fatalf("SimScreenshot(..., workspacePath=%q) err = %v, want absolute-path error", relWS, err)
+		}
+	}
+}

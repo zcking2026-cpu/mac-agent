@@ -887,3 +887,141 @@ func TestRejectsWriteAndDeleteThroughInternalSymlink(t *testing.T) {
 		}
 	})
 }
+
+func TestCaseOnlyRenamePreservesFileAndUpdatesCasing(t *testing.T) {
+	winRoot := t.TempDir()
+	macWorkspaceRoot := t.TempDir()
+	stateDir := t.TempDir()
+	wsID := "case-rename-11223344"
+	macWS := filepath.Join(macWorkspaceRoot, wsID)
+
+	store := NewStore(macWorkspaceRoot, stateDir)
+	runSync := func() (protocol.SyncPlanResponse, protocol.SyncApplyResult) {
+		t.Helper()
+		entries, err := ScanWorkspace(winRoot, nil, nil)
+		if err != nil {
+			t.Fatalf("ScanWorkspace: %v", err)
+		}
+		entryMap := make(map[string]protocol.FileEntry, len(entries))
+		for _, e := range entries {
+			entryMap[e.Path] = e
+		}
+		plan, err := store.Plan(wsID, protocol.SyncPlanRequest{Files: entries})
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		var buf bytes.Buffer
+		if err := BuildTarGzip(winRoot, plan.Upload, entryMap, &buf); err != nil {
+			t.Fatalf("BuildTarGzip: %v", err)
+		}
+		res, err := store.Apply(wsID, plan.PlanID, &buf)
+		if err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		return plan, res
+	}
+
+	assertDirContainsExact := func(dir string, wantName string) {
+		t.Helper()
+		dirEntries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("ReadDir(%q): %v", dir, err)
+		}
+		names := make([]string, 0, len(dirEntries))
+		for _, de := range dirEntries {
+			names = append(names, de.Name())
+			if de.Name() == wantName {
+				return
+			}
+		}
+		t.Fatalf("directory %q missing exact-cased entry %q (entries=%v)", dir, wantName, names)
+	}
+
+	// 1. Initial sync of Foo.swift and Views/Cell.swift.
+	identicalBody := []byte("struct Foo { func run() {} }\n")
+	cellBody := []byte("struct Cell {}\n")
+	writeWorkspaceFile(t, winRoot, "Foo.swift", identicalBody)
+	writeWorkspaceFile(t, winRoot, "Views/Cell.swift", cellBody)
+
+	plan1, res1 := runSync()
+	if res1.Uploaded != 2 || len(plan1.Upload) != 2 {
+		t.Fatalf("unexpected initial sync: plan=%+v res=%+v", plan1, res1)
+	}
+	assertDirContainsExact(macWS, "Foo.swift")
+	assertDirContainsExact(macWS, "Views")
+
+	// 2. Case-only rename on Windows with IDENTICAL content: Foo.swift -> foo.swift.
+	if err := os.Rename(filepath.Join(winRoot, "Foo.swift"), filepath.Join(winRoot, "foo.swift")); err != nil {
+		t.Fatalf("rename Foo.swift -> foo.swift: %v", err)
+	}
+	plan2, res2 := runSync()
+	if !reflect.DeepEqual(plan2.Upload, []string{"foo.swift"}) {
+		t.Fatalf("plan2.Upload = %v, want [foo.swift]", plan2.Upload)
+	}
+	if !reflect.DeepEqual(plan2.Delete, []string{"Foo.swift"}) {
+		t.Fatalf("plan2.Delete = %v, want [Foo.swift]", plan2.Delete)
+	}
+	if plan2.UnchangedCount != 1 || res2.Uploaded != 1 || res2.Deleted != 1 || res2.Unchanged != 1 {
+		t.Fatalf("unexpected sync2 counts: plan=%+v res=%+v", plan2, res2)
+	}
+	if got := readWorkspaceFile(t, macWS, "foo.swift"); got != string(identicalBody) {
+		t.Fatalf("foo.swift content = %q, want %q", got, string(identicalBody))
+	}
+	assertDirContainsExact(macWS, "foo.swift")
+	tracked2 := readTrackedFileKeys(t, stateDir, wsID)
+	if _, ok := tracked2["foo.swift"]; !ok {
+		t.Fatalf("tracked_files missing foo.swift: %+v", tracked2)
+	}
+	if _, stale := tracked2["Foo.swift"]; stale {
+		t.Fatalf("tracked_files still contains stale Foo.swift: %+v", tracked2)
+	}
+
+	// 3. Case-only rename WITH modified content: foo.swift -> FOO.swift.
+	modifiedBody := []byte("struct FOO { func runV2() {} }\n")
+	if err := os.Rename(filepath.Join(winRoot, "foo.swift"), filepath.Join(winRoot, "FOO.swift")); err != nil {
+		t.Fatalf("rename foo.swift -> FOO.swift: %v", err)
+	}
+	writeWorkspaceFile(t, winRoot, "FOO.swift", modifiedBody)
+	plan3, res3 := runSync()
+	if !reflect.DeepEqual(plan3.Upload, []string{"FOO.swift"}) || !reflect.DeepEqual(plan3.Delete, []string{"foo.swift"}) {
+		t.Fatalf("unexpected plan3: %+v", plan3)
+	}
+	if res3.Uploaded != 1 || res3.Deleted != 1 {
+		t.Fatalf("unexpected res3: %+v", res3)
+	}
+	if got := readWorkspaceFile(t, macWS, "FOO.swift"); got != string(modifiedBody) {
+		t.Fatalf("FOO.swift content = %q, want %q", got, string(modifiedBody))
+	}
+	assertDirContainsExact(macWS, "FOO.swift")
+	tracked3 := readTrackedFileKeys(t, stateDir, wsID)
+	if _, ok := tracked3["FOO.swift"]; !ok {
+		t.Fatalf("tracked_files missing FOO.swift: %+v", tracked3)
+	}
+	if _, stale := tracked3["foo.swift"]; stale {
+		t.Fatalf("tracked_files still contains stale foo.swift: %+v", tracked3)
+	}
+
+	// 4. Directory case-only rename with IDENTICAL content: Views/Cell.swift -> views/Cell.swift.
+	if err := os.Rename(filepath.Join(winRoot, "Views"), filepath.Join(winRoot, "views")); err != nil {
+		t.Fatalf("rename Views -> views: %v", err)
+	}
+	plan4, res4 := runSync()
+	if !reflect.DeepEqual(plan4.Upload, []string{"views/Cell.swift"}) || !reflect.DeepEqual(plan4.Delete, []string{"Views/Cell.swift"}) {
+		t.Fatalf("unexpected plan4: %+v", plan4)
+	}
+	if res4.Uploaded != 1 || res4.Deleted != 1 {
+		t.Fatalf("unexpected res4: %+v", res4)
+	}
+	if got := readWorkspaceFile(t, macWS, "views/Cell.swift"); got != string(cellBody) {
+		t.Fatalf("views/Cell.swift content = %q, want %q", got, string(cellBody))
+	}
+	assertDirContainsExact(macWS, "views")
+	assertDirContainsExact(filepath.Join(macWS, "views"), "Cell.swift")
+	tracked4 := readTrackedFileKeys(t, stateDir, wsID)
+	if _, ok := tracked4["views/Cell.swift"]; !ok {
+		t.Fatalf("tracked_files missing views/Cell.swift: %+v", tracked4)
+	}
+	if _, stale := tracked4["Views/Cell.swift"]; stale {
+		t.Fatalf("tracked_files still contains stale Views/Cell.swift: %+v", tracked4)
+	}
+}

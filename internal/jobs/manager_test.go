@@ -180,15 +180,41 @@ func TestHydrateEnvSetsUTF8AndMergesExtraPath(t *testing.T) {
 		}
 	}
 
-	// Deterministic login-shell env -0 merge test (including shell banner noise before NUL).
+	// Deterministic login-shell env probe & NUL-delimited awk-style output test
+	// (including rc startup banner noise before the NUL sentinel, multi-line values, and macOS awk fallback command).
+	wantCmd := `printf '\0'; env -0 2>/dev/null || /usr/bin/awk 'BEGIN{for(k in ENVIRON) printf "%s=%s%c",k,ENVIRON[k],0}'`
+	if loginShellEnvProbeCmd != wantCmd {
+		t.Fatalf("loginShellEnvProbeCmd = %q, want %q", loginShellEnvProbeCmd, wantCmd)
+	}
+	if strings.Contains(loginShellEnvProbeCmd, "env -0") && !strings.Contains(loginShellEnvProbeCmd, "awk") {
+		t.Fatalf("probe command lacks BSD/macOS awk fallback: %q", loginShellEnvProbeCmd)
+	}
+
 	base := []string{"PATH=/usr/bin:/bin", "KEEP_BASE=1", "LANG=C"}
-	shellNullOut := []byte("Welcome banner\x00PATH=/Users/dev/.nvm/bin:/usr/local/bin\x00CARGO_HOME=/Users/dev/.cargo\x00MULTI=line1\nline2\x00")
-	merged := hydrateEnv(base, parseNullEnv(shellNullOut), "/Users/dev", ":", []string{"/extra/bin"}, map[string]string{"FOO": "bar"})
+	shellBannerAndAwkOut := []byte(
+		"Welcome banner\nBANNER_NOISE=ignore_me\n\x00" +
+			"PATH=/Users/dev/.nvm/bin:/usr/local/bin\x00" +
+			"CARGO_HOME=/Users/dev/.cargo\x00" +
+			"MULTI=line1\nline2=still_val\x00" +
+			"EMPTY=\x00" +
+			"BAD KEY=nope\x00",
+	)
+	parsedProbe := parseProbeNullEnv(shellBannerAndAwkOut)
+	merged := hydrateEnv(base, parsedProbe, "/Users/dev", ":", []string{"/extra/bin"}, map[string]string{"FOO": "bar"})
 	mm := envSliceToMap(merged)
+	if _, leaked := mm["BANNER_NOISE"]; leaked {
+		t.Fatalf("startup banner variable before NUL sentinel leaked into env: %+v", mm)
+	}
+	if _, leaked := mm["BAD KEY"]; leaked {
+		t.Fatalf("invalid env key leaked into env: %+v", mm)
+	}
 	if mm["KEEP_BASE"] != "1" || mm["CARGO_HOME"] != "/Users/dev/.cargo" || mm["FOO"] != "bar" {
 		t.Fatalf("unexpected merged env: %+v", mm)
 	}
-	if mm["MULTI"] != "line1\nline2" {
+	if val, ok := mm["EMPTY"]; !ok || val != "" {
+		t.Fatalf("EMPTY env var = (%q, %v), want (\"\", true)", val, ok)
+	}
+	if mm["MULTI"] != "line1\nline2=still_val" {
 		t.Fatalf("MULTI = %q, want multiline value", mm["MULTI"])
 	}
 	if mm["LANG"] != "en_US.UTF-8" || mm["LC_ALL"] != "en_US.UTF-8" {
@@ -198,6 +224,9 @@ func TestHydrateEnvSetsUTF8AndMergesExtraPath(t *testing.T) {
 		if !strings.Contains(mm["PATH"], want) {
 			t.Fatalf("merged PATH %q missing %q", mm["PATH"], want)
 		}
+	}
+	if got := parseProbeNullEnv([]byte("no-nul-sentinel")); got != nil {
+		t.Fatalf("parseProbeNullEnv without NUL sentinel = %v, want nil", got)
 	}
 }
 
@@ -432,6 +461,145 @@ func TestJobLogPaginationUTF8AndTailLines(t *testing.T) {
 	}
 	if tailOne.Content != "final-line-without-newline: 最后一行无换行符_END" {
 		t.Fatalf("tailLines(1) = %q", tailOne.Content)
+	}
+}
+
+func TestJobLogTailLinesWithLimitReturnsNewestBytes(t *testing.T) {
+	mgr, _, _, _ := newTestManager(t, 50, 7)
+
+	// 1. Finished job whose last 200 lines exceed limit: ReadLogs must return the newest
+	// trailing <= limit bytes (containing the final error line), aligned to valid UTF-8.
+	const totalLines = 250
+	req := helperJobRequest("ws-tail-limit", "utf8_stream", strconv.Itoa(totalLines))
+	req.WaitMs = 15000
+	jobInfo, err := mgr.Start(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Start utf8_stream: %v", err)
+	}
+	if jobInfo.Status != protocol.JobSucceeded {
+		t.Fatalf("job Status = %q, want succeeded", jobInfo.Status)
+	}
+
+	const limit = 301 // Intentionally cuts across multi-byte CJK/emoji runes inside the 200-line tail window.
+	resp, err := mgr.ReadLogs(context.Background(), jobInfo.JobID, 0, limit, 200, 0)
+	if err != nil {
+		t.Fatalf("ReadLogs tail_lines+limit: %v", err)
+	}
+	if len(resp.Content) == 0 || len(resp.Content) > limit {
+		t.Fatalf("Content len = %d, want (0, %d]", len(resp.Content), limit)
+	}
+	if len(resp.Content) <= limit-utf8.UTFMax {
+		t.Fatalf("Content len = %d unexpectedly small for limit=%d", len(resp.Content), limit)
+	}
+	if !utf8.ValidString(resp.Content) {
+		t.Fatalf("Content is not valid UTF-8: %q", resp.Content)
+	}
+	wantSuffix := "line-0250: 你好世界_并发多字节日志测试_🚀_alpha\nfinal-line-without-newline: 最后一行无换行符_END"
+	if !strings.HasSuffix(resp.Content, wantSuffix) {
+		t.Fatalf("tail_lines+limit returned older bytes instead of newest tail:\ngot:  %q\nwant suffix: %q", resp.Content, wantSuffix)
+	}
+	if strings.Contains(resp.Content, "line-0051:") {
+		t.Fatalf("tail_lines+limit unexpectedly included oldest line of tail window: %q", resp.Content)
+	}
+	if resp.Offset != resp.TotalBytes-int64(len(resp.Content)) {
+		t.Fatalf("Offset = %d, want TotalBytes(%d)-len(%d)=%d", resp.Offset, resp.TotalBytes, len(resp.Content), resp.TotalBytes-int64(len(resp.Content)))
+	}
+	if resp.NextOffset != resp.TotalBytes || !resp.EOF {
+		t.Fatalf("NextOffset=%d TotalBytes=%d EOF=%v, want NextOffset==TotalBytes and EOF=true", resp.NextOffset, resp.TotalBytes, resp.EOF)
+	}
+
+	// 2. Running job with tailLines + limit AND an incomplete trailing UTF-8 rune at EOF:
+	// must trim both head and tail partial runes, preserve accurate Offset/NextOffset/EOF,
+	// and allow incremental resumption from NextOffset to recover the complete rune.
+	if err := os.MkdirAll(mgr.jobsDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll jobsDir: %v", err)
+	}
+	jobID := "job-running-tail-utf8-0001"
+	logPath := filepath.Join(mgr.jobsDir, jobID+".log")
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		t.Fatalf("open log file: %v", err)
+	}
+	defer f.Close()
+
+	rec := &jobRecord{
+		info: protocol.JobInfo{
+			JobID:       jobID,
+			WorkspaceID: "ws-tail-utf8",
+			Command:     "xcodebuild",
+			Status:      protocol.JobRunning,
+			StartedAt:   time.Now().UTC(),
+		},
+		logPath:  logPath,
+		logFile:  f,
+		cancelCh: make(chan struct{}),
+		waitDone: make(chan struct{}),
+		done:     make(chan struct{}),
+		notifyCh: make(chan struct{}),
+	}
+	mgr.mu.Lock()
+	mgr.jobs[jobID] = rec
+	mgr.mu.Unlock()
+
+	writer := &jobLogWriter{job: rec}
+	var headLines strings.Builder
+	for i := 1; i <= 8; i++ {
+		fmt.Fprintf(&headLines, "older-line-%02d: 你好世界测试日志内容_padding\n", i)
+	}
+	headLines.WriteString("FINAL_XCODE_ERROR: 测试_")
+	// Append first 2 bytes of 3-byte UTF-8 rune '中' (0xE4 0xB8 0xAD).
+	partialPayload := append([]byte(headLines.String()), 0xE4, 0xB8)
+	if _, err := writer.Write(partialPayload); err != nil {
+		t.Fatalf("writer.Write partial: %v", err)
+	}
+
+	// Choose limit so slice start falls inside a multi-byte rune in older-line while tail ends mid-rune.
+	const runLimit = 50
+	runResp, err := mgr.ReadLogs(context.Background(), jobID, 0, runLimit, 10, 0)
+	if err != nil {
+		t.Fatalf("ReadLogs running tail_lines+limit: %v", err)
+	}
+	if runResp.EOF {
+		t.Fatalf("running job returned EOF=true")
+	}
+	if !utf8.ValidString(runResp.Content) {
+		t.Fatalf("running tail_lines+limit returned invalid UTF-8: %q", runResp.Content)
+	}
+	if !strings.HasSuffix(runResp.Content, "FINAL_XCODE_ERROR: 测试_") {
+		t.Fatalf("running tail_lines+limit Content = %q, want suffix %q", runResp.Content, "FINAL_XCODE_ERROR: 测试_")
+	}
+	if strings.Contains(runResp.Content, "older-line-01") {
+		t.Fatalf("running tail_lines+limit included older-line-01: %q", runResp.Content)
+	}
+	if runResp.NextOffset != runResp.Offset+int64(len(runResp.Content)) {
+		t.Fatalf("NextOffset=%d != Offset(%d)+len(%d)", runResp.NextOffset, runResp.Offset, len(runResp.Content))
+	}
+	if runResp.NextOffset != runResp.TotalBytes-2 {
+		t.Fatalf("NextOffset=%d, want TotalBytes(%d)-2=%d so incomplete rune bytes are retried", runResp.NextOffset, runResp.TotalBytes, runResp.TotalBytes-2)
+	}
+
+	// Finish the split UTF-8 rune and mark the job finished, then read incrementally from NextOffset.
+	if _, err := writer.Write([]byte{0xAD, '\n'}); err != nil {
+		t.Fatalf("writer.Write rest of rune: %v", err)
+	}
+	rec.mu.Lock()
+	exitZero := 0
+	finishedAt := time.Now().UTC()
+	rec.info.Status = protocol.JobSucceeded
+	rec.info.ExitCode = &exitZero
+	rec.info.FinishedAt = &finishedAt
+	_ = rec.logFile.Close()
+	rec.logFile = nil
+	rec.broadcastLocked()
+	close(rec.done)
+	rec.mu.Unlock()
+
+	contResp, err := mgr.ReadLogs(context.Background(), jobID, runResp.NextOffset, 4096, 0, 0)
+	if err != nil {
+		t.Fatalf("ReadLogs continuation: %v", err)
+	}
+	if contResp.Content != "中\n" || !contResp.EOF || contResp.NextOffset != contResp.TotalBytes {
+		t.Fatalf("continuation ReadLogs = %+v, want Content=%q EOF=true NextOffset==TotalBytes", contResp, "中\n")
 	}
 }
 

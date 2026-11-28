@@ -129,16 +129,17 @@ func (c *Client) Info(ctx context.Context) (protocol.HostInfoResponse, error) {
 // SyncWorkspace scans workspacePath on Windows, diffs against the Mac workspace via sync/plan,
 // and streams only changed/new files as a gzipped tar archive to sync/apply.
 func (c *Client) SyncWorkspace(ctx context.Context, workspacePath string, opts SyncOptions) (protocol.SyncApplyResult, error) {
-	if strings.TrimSpace(workspacePath) == "" {
-		return protocol.SyncApplyResult{}, errors.New("workspace_path is required")
-	}
-
-	wsID, err := resolveWorkspaceID(opts.WorkspaceID, workspacePath)
+	wsPath, err := validateAbsWorkspacePath(workspacePath, true)
 	if err != nil {
 		return protocol.SyncApplyResult{}, err
 	}
 
-	matcher, err := ignore.LoadMatcher(workspacePath, ignore.Options{
+	wsID, err := resolveWorkspaceID(opts.WorkspaceID, wsPath)
+	if err != nil {
+		return protocol.SyncApplyResult{}, err
+	}
+
+	matcher, err := ignore.LoadMatcher(wsPath, ignore.Options{
 		IncludeGit:    opts.IncludeGit,
 		ExtraExcludes: opts.ExtraExcludes,
 		ExtraIncludes: opts.ExtraIncludes,
@@ -148,7 +149,7 @@ func (c *Client) SyncWorkspace(ctx context.Context, workspacePath string, opts S
 	}
 
 	execGlobs := mergeGlobs(c.cfg.ExecutableGlobs, opts.ExecutableGlobs)
-	entries, err := syncer.ScanWorkspace(workspacePath, matcher, execGlobs)
+	entries, err := syncer.ScanWorkspace(wsPath, matcher, execGlobs)
 	if err != nil {
 		return protocol.SyncApplyResult{}, fmt.Errorf("scan workspace: %w", err)
 	}
@@ -173,7 +174,7 @@ func (c *Client) SyncWorkspace(ctx context.Context, workspacePath string, opts S
 	pr, pw := io.Pipe()
 	buildErrCh := make(chan error, 1)
 	go func() {
-		buildErr := syncer.BuildTarGzip(workspacePath, plan.Upload, entryMap, pw)
+		buildErr := syncer.BuildTarGzip(wsPath, plan.Upload, entryMap, pw)
 		_ = pw.CloseWithError(buildErr)
 		buildErrCh <- buildErr
 	}()
@@ -292,8 +293,12 @@ func (c *Client) PullArtifact(
 	if strings.TrimSpace(remotePath) == "" {
 		return protocol.ArtifactMeta{}, errors.New("remote_path is required")
 	}
+	wsPath, err := validateAbsWorkspacePath(workspacePath, false)
+	if err != nil {
+		return protocol.ArtifactMeta{}, err
+	}
 
-	resolvedDest, err := security.ValidateWindowsWritePath(destPath, workspacePath, c.cfg.AllowedOutputDirs, overwrite)
+	resolvedDest, err := security.ValidateWindowsWritePath(destPath, wsPath, c.cfg.AllowedOutputDirs, overwrite)
 	if err != nil {
 		return protocol.ArtifactMeta{}, err
 	}
@@ -416,11 +421,14 @@ func (c *Client) SimScreenshot(ctx context.Context, udid, saveTo, workspacePath 
 	if strings.TrimSpace(udid) == "" {
 		return nil, "", errors.New("simulator udid is required")
 	}
+	wsPath, err := validateAbsWorkspacePath(workspacePath, false)
+	if err != nil {
+		return nil, "", err
+	}
 
 	var resolvedSaveTo string
 	if strings.TrimSpace(saveTo) != "" {
-		var err error
-		resolvedSaveTo, err = security.ValidateWindowsWritePath(saveTo, workspacePath, c.cfg.AllowedOutputDirs, overwrite)
+		resolvedSaveTo, err = security.ValidateWindowsWritePath(saveTo, wsPath, c.cfg.AllowedOutputDirs, overwrite)
 		if err != nil {
 			return nil, "", err
 		}
@@ -589,6 +597,20 @@ func writeFileAtomically(resolvedDest string, overwrite bool, writeFn func(io.Wr
 	}
 	cleanup = false
 	return n, meta, nil
+}
+
+func validateAbsWorkspacePath(workspacePath string, required bool) (string, error) {
+	trimmed := strings.TrimSpace(workspacePath)
+	if trimmed == "" {
+		if required {
+			return "", errors.New("workspace_path is required")
+		}
+		return "", nil
+	}
+	if !filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("workspace_path %q must be an absolute path", workspacePath)
+	}
+	return trimmed, nil
 }
 
 func resolveWorkspaceID(workspaceID, workspacePath string) (string, error) {

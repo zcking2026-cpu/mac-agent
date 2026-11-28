@@ -39,6 +39,8 @@ func HydrateEnv(extraPath []string, extraEnv map[string]string) []string {
 	return hydrateEnv(os.Environ(), loginEnv, home, string(os.PathListSeparator), extraPath, extraEnv)
 }
 
+const loginShellEnvProbeCmd = `printf '\0'; env -0 2>/dev/null || /usr/bin/awk 'BEGIN{for(k in ENVIRON) printf "%s=%s%c",k,ENVIRON[k],0}'`
+
 func probeLoginShellEnv() []string {
 	shell := strings.TrimSpace(os.Getenv("SHELL"))
 	if shell == "" {
@@ -53,13 +55,21 @@ func probeLoginShellEnv() []string {
 	defer cancel()
 
 	// Print a leading NUL byte so any startup banner emitted by interactive rc scripts
-	// is isolated into a separate record and ignored during parsing.
-	cmd := exec.CommandContext(ctx, shell, "-l", "-c", "printf '\\0'; env -0")
+	// is isolated before the sentinel and ignored during parsing.
+	cmd := exec.CommandContext(ctx, shell, "-l", "-c", loginShellEnvProbeCmd)
 	out, err := cmd.Output()
 	if err != nil || len(out) == 0 {
 		return nil
 	}
-	return parseNullEnv(out)
+	return parseProbeNullEnv(out)
+}
+
+func parseProbeNullEnv(raw []byte) []string {
+	idx := bytes.IndexByte(raw, 0)
+	if idx < 0 {
+		return nil
+	}
+	return parseNullEnv(raw[idx+1:])
 }
 
 func parseNullEnv(raw []byte) []string {

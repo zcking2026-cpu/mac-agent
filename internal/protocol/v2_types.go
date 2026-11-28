@@ -89,11 +89,12 @@ type EnvIssue struct {
 
 // EnvInstallRequest is sent to POST /v1/env/install.
 type EnvInstallRequest struct {
-	Manager    string   `json:"manager"`
-	Action     string   `json:"action,omitempty"`
-	Packages   []string `json:"packages,omitempty"`
-	WaitMs     int      `json:"wait_ms,omitempty"`
-	TimeoutSec int      `json:"timeout_sec,omitempty"`
+	Manager     string   `json:"manager"`
+	Action      string   `json:"action,omitempty"`
+	Packages    []string `json:"packages,omitempty"`
+	WaitMs      int      `json:"wait_ms,omitempty"`
+	TimeoutSec  int      `json:"timeout_sec,omitempty"`
+	QueuePolicy string   `json:"queue_policy,omitempty"`
 }
 
 // HostExecRequest is sent to POST /v1/host/exec.
@@ -276,13 +277,13 @@ type ProvisioningProfile struct {
 
 // SigningStatusResponse is returned by GET /v1/signing/status.
 type SigningStatusResponse struct {
-	Identities             []SigningIdentity     `json:"identities"`
-	BuildKeychainIdentities []SigningIdentity    `json:"build_keychain_identities"`
-	Profiles               []ProvisioningProfile `json:"profiles"`
-	BuildKeychainPath      string                `json:"build_keychain_path"`
-	BuildKeychainExists    bool                  `json:"build_keychain_exists"`
-	BuildKeychainUnlocked  bool                  `json:"build_keychain_unlocked"`
-	ManualImportCommand    string                `json:"manual_import_command,omitempty"`
+	Identities              []SigningIdentity     `json:"identities"`
+	BuildKeychainIdentities []SigningIdentity     `json:"build_keychain_identities"`
+	Profiles                []ProvisioningProfile `json:"profiles"`
+	BuildKeychainPath       string                `json:"build_keychain_path"`
+	BuildKeychainExists     bool                  `json:"build_keychain_exists"`
+	BuildKeychainUnlocked   bool                  `json:"build_keychain_unlocked"`
+	ManualImportCommand     string                `json:"manual_import_command,omitempty"`
 }
 
 // SigningKeychainRequest is sent to POST /v1/signing/keychain/create|unlock.

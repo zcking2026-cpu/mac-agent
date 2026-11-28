@@ -21,21 +21,25 @@ func (e APIError) Error() string {
 
 // HealthResponse is returned by GET /v1/health.
 type HealthResponse struct {
-	OK      bool   `json:"ok"`
-	Version string `json:"version"`
+	OK         bool   `json:"ok"`
+	Version    string `json:"version"`
+	InstanceID string `json:"instance_id,omitempty"`
 }
 
 // HostInfoResponse is returned by GET /v1/info.
 type HostInfoResponse struct {
-	Version       string        `json:"version"`
-	OS            string        `json:"os"`
-	Arch          string        `json:"arch"`
-	Hostname      string        `json:"hostname"`
-	WorkspaceRoot string        `json:"workspace_root"`
-	DiskFreeBytes uint64        `json:"disk_free_bytes"`
-	Toolchains    ToolchainInfo `json:"toolchains"`
-	Sleep         SleepStatus   `json:"sleep"`
-	ActiveJobs    []JobInfo     `json:"active_jobs"`
+	Version       string           `json:"version"`
+	OS            string           `json:"os"`
+	Arch          string           `json:"arch"`
+	Hostname      string           `json:"hostname"`
+	WorkspaceRoot string           `json:"workspace_root"`
+	DiskFreeBytes uint64           `json:"disk_free_bytes"`
+	Toolchains    ToolchainInfo    `json:"toolchains"`
+	Sleep         SleepStatus      `json:"sleep"`
+	ActiveJobs    []JobInfo        `json:"active_jobs"`
+	QueuedJobs    []JobInfo        `json:"queued_jobs,omitempty"`
+	Concurrency   *ConcurrencyInfo `json:"concurrency,omitempty"`
+	ActiveLeases  []LeaseInfo      `json:"active_leases,omitempty"`
 }
 
 // ToolchainInfo reports detected macOS developer tools on the Mac host.
@@ -109,6 +113,7 @@ type SyncApplyResult struct {
 type JobStatus string
 
 const (
+	JobQueued    JobStatus = "queued"
 	JobRunning   JobStatus = "running"
 	JobSucceeded JobStatus = "succeeded"
 	JobFailed    JobStatus = "failed"
@@ -134,6 +139,7 @@ type JobStartRequest struct {
 	TimeoutSec  int               `json:"timeout_sec,omitempty"`
 	Exclusive   *bool             `json:"exclusive,omitempty"`
 	WaitMs      int               `json:"wait_ms,omitempty"`
+	QueuePolicy string            `json:"queue_policy,omitempty"`
 }
 
 // IsExclusive returns the effective Exclusive setting (defaults to true when nil).
@@ -146,30 +152,33 @@ func (r JobStartRequest) IsExclusive() bool {
 
 // JobInfo describes a job's state, timing, and optional inline output.
 type JobInfo struct {
-	JobID       string     `json:"job_id"`
-	WorkspaceID string     `json:"workspace_id"`
-	Command     string     `json:"command"`
-	Status      JobStatus  `json:"status"`
-	ExitCode    *int       `json:"exit_code,omitempty"`
-	StartedAt   time.Time  `json:"started_at"`
-	FinishedAt  *time.Time `json:"finished_at,omitempty"`
-	DurationMs  int64      `json:"duration_ms"`
-	LogSize     int64      `json:"log_size"`
-	Output      string     `json:"output,omitempty"`
-	NextOffset  int64      `json:"next_offset"`
-	Truncated   bool       `json:"truncated,omitempty"`
+	JobID         string     `json:"job_id"`
+	WorkspaceID   string     `json:"workspace_id"`
+	Command       string     `json:"command"`
+	Status        JobStatus  `json:"status"`
+	ExitCode      *int       `json:"exit_code,omitempty"`
+	QueuedAt      *time.Time `json:"queued_at,omitempty"`
+	QueuePosition int        `json:"queue_position,omitempty"`
+	StartedAt     time.Time  `json:"started_at"`
+	FinishedAt    *time.Time `json:"finished_at,omitempty"`
+	DurationMs    int64      `json:"duration_ms"`
+	LogSize       int64      `json:"log_size"`
+	Output        string     `json:"output,omitempty"`
+	NextOffset    int64      `json:"next_offset"`
+	Truncated     bool       `json:"truncated,omitempty"`
 }
 
 // JobLogsResponse is returned by GET /v1/jobs/{id}/logs.
 type JobLogsResponse struct {
-	JobID      string    `json:"job_id"`
-	Status     JobStatus `json:"status"`
-	ExitCode   *int      `json:"exit_code,omitempty"`
-	Offset     int64     `json:"offset"`
-	NextOffset int64     `json:"next_offset"`
-	EOF        bool      `json:"eof"`
-	Content    string    `json:"content"`
-	TotalBytes int64     `json:"total_bytes"`
+	JobID         string    `json:"job_id"`
+	Status        JobStatus `json:"status"`
+	QueuePosition int       `json:"queue_position,omitempty"`
+	ExitCode      *int      `json:"exit_code,omitempty"`
+	Offset        int64     `json:"offset"`
+	NextOffset    int64     `json:"next_offset"`
+	EOF           bool      `json:"eof"`
+	Content       string    `json:"content"`
+	TotalBytes    int64     `json:"total_bytes"`
 }
 
 // WorkspaceFileInfo describes a remote file or bundle discovered inside a workspace.

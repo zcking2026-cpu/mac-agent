@@ -301,3 +301,149 @@ func TestNoAuthConfigAndEnvOverrides(t *testing.T) {
 		t.Fatalf("envOnly = %+v, want URL+NoAuth=true", envOnly)
 	}
 }
+
+func TestDaemonConfigV3DefaultsClampingAndPolicy(t *testing.T) {
+	def := DefaultDaemonConfig()
+	if def.MaxConcurrentJobs != 2 {
+		t.Fatalf("MaxConcurrentJobs = %d, want 2", def.MaxConcurrentJobs)
+	}
+	if def.MaxQueuedJobs != 20 {
+		t.Fatalf("MaxQueuedJobs = %d, want 20", def.MaxQueuedJobs)
+	}
+	if def.MaxQueueWaitSec != 1800 {
+		t.Fatalf("MaxQueueWaitSec = %d, want 1800", def.MaxQueueWaitSec)
+	}
+	if def.DefaultLeaseTTLSec != 180 {
+		t.Fatalf("DefaultLeaseTTLSec = %d, want 180", def.DefaultLeaseTTLSec)
+	}
+	if def.MaxLeaseTTLSec != 1800 {
+		t.Fatalf("MaxLeaseTTLSec = %d, want 1800", def.MaxLeaseTTLSec)
+	}
+	if !def.IsSelfUpdateAllowed() {
+		t.Fatalf("IsSelfUpdateAllowed() = false, want true")
+	}
+	if def.CodesignIdentity != "" {
+		t.Fatalf("CodesignIdentity = %q, want empty", def.CodesignIdentity)
+	}
+
+	tmpDir := t.TempDir()
+
+	// Partial JSON should inherit V3 defaults.
+	partialPath := filepath.Join(tmpDir, "partial-v3.json")
+	if err := os.WriteFile(partialPath, []byte(`{"token":"tok"}`), 0o600); err != nil {
+		t.Fatalf("write partial-v3.json: %v", err)
+	}
+	partial, err := LoadDaemonConfig(partialPath)
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig(partial-v3) failed: %v", err)
+	}
+	if partial.MaxConcurrentJobs != 2 || partial.MaxQueuedJobs != 20 || partial.MaxQueueWaitSec != 1800 ||
+		partial.DefaultLeaseTTLSec != 180 || partial.MaxLeaseTTLSec != 1800 || !partial.IsSelfUpdateAllowed() {
+		t.Fatalf("partial V3 defaults not preserved: %+v", partial)
+	}
+
+	// Zero / negative values reset to defaults.
+	zeroPath := filepath.Join(tmpDir, "zero-v3.json")
+	zeroJSON := `{
+  "token": "tok",
+  "max_concurrent_jobs": 0,
+  "max_queued_jobs": -5,
+  "max_queue_wait_sec": 0,
+  "default_lease_ttl_sec": -10,
+  "max_lease_ttl_sec": 0
+}`
+	if err := os.WriteFile(zeroPath, []byte(zeroJSON), 0o600); err != nil {
+		t.Fatalf("write zero-v3.json: %v", err)
+	}
+	zeroCfg, err := LoadDaemonConfig(zeroPath)
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig(zero-v3) failed: %v", err)
+	}
+	if zeroCfg.MaxConcurrentJobs != 2 || zeroCfg.MaxQueuedJobs != 20 || zeroCfg.MaxQueueWaitSec != 1800 ||
+		zeroCfg.DefaultLeaseTTLSec != 180 || zeroCfg.MaxLeaseTTLSec != 1800 {
+		t.Fatalf("zero/negative values should fallback to defaults, got: %+v", zeroCfg)
+	}
+
+	// Low out-of-bounds values clamp to minimums.
+	lowPath := filepath.Join(tmpDir, "low-v3.json")
+	lowJSON := `{
+  "token": "tok",
+  "max_concurrent_jobs": 1,
+  "max_queued_jobs": 1,
+  "max_queue_wait_sec": 5,
+  "default_lease_ttl_sec": 5,
+  "max_lease_ttl_sec": 10
+}`
+	if err := os.WriteFile(lowPath, []byte(lowJSON), 0o600); err != nil {
+		t.Fatalf("write low-v3.json: %v", err)
+	}
+	lowCfg, err := LoadDaemonConfig(lowPath)
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig(low-v3) failed: %v", err)
+	}
+	if lowCfg.MaxConcurrentJobs != 1 || lowCfg.MaxQueuedJobs != 1 || lowCfg.MaxQueueWaitSec != 30 ||
+		lowCfg.DefaultLeaseTTLSec != 15 || lowCfg.MaxLeaseTTLSec != 15 {
+		t.Fatalf("low clamping mismatch: %+v", lowCfg)
+	}
+
+	// High out-of-bounds values clamp to maximums.
+	highPath := filepath.Join(tmpDir, "high-v3.json")
+	highJSON := `{
+  "token": "tok",
+  "max_concurrent_jobs": 100,
+  "max_queued_jobs": 999,
+  "max_queue_wait_sec": 99999,
+  "default_lease_ttl_sec": 9999,
+  "max_lease_ttl_sec": 99999
+}`
+	if err := os.WriteFile(highPath, []byte(highJSON), 0o600); err != nil {
+		t.Fatalf("write high-v3.json: %v", err)
+	}
+	highCfg, err := LoadDaemonConfig(highPath)
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig(high-v3) failed: %v", err)
+	}
+	if highCfg.MaxConcurrentJobs != 32 || highCfg.MaxQueuedJobs != 200 || highCfg.MaxQueueWaitSec != 7200 ||
+		highCfg.DefaultLeaseTTLSec != 1800 || highCfg.MaxLeaseTTLSec != 7200 {
+		t.Fatalf("high clamping mismatch: %+v", highCfg)
+	}
+
+	// MaxLeaseTTLSec < DefaultLeaseTTLSec clamps up to DefaultLeaseTTLSec.
+	relPath := filepath.Join(tmpDir, "rel-v3.json")
+	relJSON := `{
+  "token": "tok",
+  "default_lease_ttl_sec": 600,
+  "max_lease_ttl_sec": 300,
+  "allow_self_update": false,
+  "codesign_identity": "Developer ID Application: Test (TEAMID)"
+}`
+	if err := os.WriteFile(relPath, []byte(relJSON), 0o600); err != nil {
+		t.Fatalf("write rel-v3.json: %v", err)
+	}
+	relCfg, err := LoadDaemonConfig(relPath)
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig(rel-v3) failed: %v", err)
+	}
+	if relCfg.DefaultLeaseTTLSec != 600 || relCfg.MaxLeaseTTLSec != 600 {
+		t.Fatalf("MaxLeaseTTLSec < DefaultLeaseTTLSec clamping failed: default=%d max=%d", relCfg.DefaultLeaseTTLSec, relCfg.MaxLeaseTTLSec)
+	}
+	if relCfg.IsSelfUpdateAllowed() {
+		t.Fatalf("IsSelfUpdateAllowed() = true, want false")
+	}
+	if relCfg.CodesignIdentity != "Developer ID Application: Test (TEAMID)" {
+		t.Fatalf("CodesignIdentity = %q, want Developer ID Application: Test (TEAMID)", relCfg.CodesignIdentity)
+	}
+
+	// Round-trip save & load preserves codesign_identity and allow_self_update=false.
+	rtPath := filepath.Join(tmpDir, "roundtrip-v3.json")
+	if err := SaveDaemonConfig(rtPath, relCfg); err != nil {
+		t.Fatalf("SaveDaemonConfig(relCfg) failed: %v", err)
+	}
+	rtCfg, err := LoadDaemonConfig(rtPath)
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig(roundtrip-v3) failed: %v", err)
+	}
+	if rtCfg.CodesignIdentity != relCfg.CodesignIdentity || rtCfg.IsSelfUpdateAllowed() {
+		t.Fatalf("roundtrip mismatch: %+v", rtCfg)
+	}
+}

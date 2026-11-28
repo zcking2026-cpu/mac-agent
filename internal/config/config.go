@@ -42,6 +42,21 @@ type DaemonConfig struct {
 	MaxRecordingSec         int               `json:"max_recording_sec"`
 	RecordingRetentionCount int               `json:"recording_retention_count"`
 	RecordingRetentionDays  int               `json:"recording_retention_days"`
+	MaxConcurrentJobs       int               `json:"max_concurrent_jobs"`
+	MaxQueuedJobs           int               `json:"max_queued_jobs"`
+	MaxQueueWaitSec         int               `json:"max_queue_wait_sec"`
+	DefaultLeaseTTLSec      int               `json:"default_lease_ttl_sec"`
+	MaxLeaseTTLSec          int               `json:"max_lease_ttl_sec"`
+	AllowSelfUpdate         *bool             `json:"allow_self_update,omitempty"`
+	CodesignIdentity        string            `json:"codesign_identity,omitempty"`
+}
+
+// IsSelfUpdateAllowed returns whether POST /v1/daemon/upgrade is permitted (defaults to true when unset).
+func (c DaemonConfig) IsSelfUpdateAllowed() bool {
+	if c.AllowSelfUpdate == nil {
+		return true
+	}
+	return *c.AllowSelfUpdate
 }
 
 // IsHostExecAllowed returns whether POST /v1/host/exec is permitted (defaults to true when unset).
@@ -103,6 +118,11 @@ func DefaultDaemonConfig() DaemonConfig {
 		MaxRecordingSec:         120,
 		RecordingRetentionCount: 20,
 		RecordingRetentionDays:  7,
+		MaxConcurrentJobs:       2,
+		MaxQueuedJobs:           20,
+		MaxQueueWaitSec:         1800,
+		DefaultLeaseTTLSec:      180,
+		MaxLeaseTTLSec:          1800,
 	}
 }
 
@@ -150,12 +170,26 @@ func LoadDaemonConfig(path string) (DaemonConfig, error) {
 	cfg.StateDir = expandHome(cfg.StateDir)
 	cfg.TLS.CertPath = expandHome(cfg.TLS.CertPath)
 	cfg.TLS.KeyPath = expandHome(cfg.TLS.KeyPath)
-	if cfg.MaxRecordingSec <= 0 {
-		cfg.MaxRecordingSec = 120
-	} else if cfg.MaxRecordingSec > 600 {
-		cfg.MaxRecordingSec = 600
-	}
+	cfg.MaxRecordingSec = clampDefault(cfg.MaxRecordingSec, 120, 1, 600)
+	cfg.MaxConcurrentJobs = clampDefault(cfg.MaxConcurrentJobs, 2, 1, 32)
+	cfg.MaxQueuedJobs = clampDefault(cfg.MaxQueuedJobs, 20, 1, 200)
+	cfg.MaxQueueWaitSec = clampDefault(cfg.MaxQueueWaitSec, 1800, 30, 7200)
+	cfg.DefaultLeaseTTLSec = clampDefault(cfg.DefaultLeaseTTLSec, 180, 15, 1800)
+	cfg.MaxLeaseTTLSec = clampDefault(cfg.MaxLeaseTTLSec, 1800, max(cfg.DefaultLeaseTTLSec, 15), 7200)
 	return cfg, nil
+}
+
+func clampDefault(val, defVal, minVal, maxVal int) int {
+	if val <= 0 {
+		val = defVal
+	}
+	if val < minVal {
+		return minVal
+	}
+	if val > maxVal {
+		return maxVal
+	}
+	return val
 }
 
 // SaveDaemonConfig writes daemon configuration as indented JSON with mode 0600.

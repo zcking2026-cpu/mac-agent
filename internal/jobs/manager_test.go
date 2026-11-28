@@ -1091,11 +1091,11 @@ func TestBuildQueueNoHeadOfLineBlocking(t *testing.T) {
 	ws1Req := helperJobRequest("ws1", "sleep", "5000")
 	ws1Req.WaitMs = 20
 	ws1Job, err := mgr.Start(context.Background(), ws1Req)
-	if err != nil {
-		t.Fatalf("Start ws1: %v", err)
+	if err != nil || ws1Job.Status != protocol.JobRunning {
+		t.Fatalf("Start ws1 = %+v err=%v", ws1Job, err)
 	}
 	defer func() {
-		_, _ = mgr.Cancel(ws1Job.JobID)
+		_ = mgr.CancelAllActiveAndQueued(context.Background())
 	}()
 
 	ws2Req := helperJobRequest("ws2", "sleep", "5000")
@@ -1184,11 +1184,11 @@ func TestBuildQueuePoliciesFailFastQueueFullAndCancel(t *testing.T) {
 	ws1Req := helperJobRequest("ws1", "sleep", "5000")
 	ws1Req.WaitMs = 20
 	ws1Job, err := mgr.Start(context.Background(), ws1Req)
-	if err != nil {
-		t.Fatalf("Start ws1: %v", err)
+	if err != nil || ws1Job.Status != protocol.JobRunning {
+		t.Fatalf("Start ws1 = %+v err=%v", ws1Job, err)
 	}
 	defer func() {
-		_, _ = mgr.Cancel(ws1Job.JobID)
+		_ = mgr.CancelAllActiveAndQueued(context.Background())
 	}()
 
 	// Invalid queue_policy returns ErrInvalidQueuePolicy.
@@ -1269,6 +1269,10 @@ func TestBuildQueuePoliciesFailFastQueueFullAndCancel(t *testing.T) {
 	if ws3After.Status != protocol.JobQueued || ws3After.QueuePosition != 1 {
 		t.Fatalf("ws3 after ws2 cancel = %+v, want queued pos=1", ws3After)
 	}
+
+	if cancelled := mgr.CancelAllActiveAndQueued(context.Background()); cancelled != 2 {
+		t.Fatalf("CancelAllActiveAndQueued = %d, want 2 (ws1 running + ws3 queued)", cancelled)
+	}
 }
 
 func TestBuildQueueWaitTimeoutAndCallerDisconnectAutoCancel(t *testing.T) {
@@ -1279,11 +1283,11 @@ func TestBuildQueueWaitTimeoutAndCallerDisconnectAutoCancel(t *testing.T) {
 	ws1Req := helperJobRequest("ws1", "sleep", "5000")
 	ws1Req.WaitMs = 20
 	ws1Job, err := mgr.Start(context.Background(), ws1Req)
-	if err != nil {
-		t.Fatalf("Start ws1: %v", err)
+	if err != nil || ws1Job.Status != protocol.JobRunning {
+		t.Fatalf("Start ws1 = %+v err=%v", ws1Job, err)
 	}
 	defer func() {
-		_, _ = mgr.Cancel(ws1Job.JobID)
+		_ = mgr.CancelAllActiveAndQueued(context.Background())
 	}()
 
 	// (a) Short queue wait expires into JobTimedOut and releases lock.
@@ -1321,8 +1325,8 @@ func TestBuildQueueWaitTimeoutAndCallerDisconnectAutoCancel(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Start ws3 with cancelled ctx err = %v, want context.Canceled", err)
 	}
-	if ws3Info.JobID != "" && ws3Info.Status != protocol.JobCancelled {
-		t.Fatalf("ws3Info status = %q, want cancelled", ws3Info.Status)
+	if ws3Info.JobID == "" || ws3Info.Status != protocol.JobCancelled {
+		t.Fatalf("ws3Info = %+v, want non-empty JobID with Status=cancelled", ws3Info)
 	}
 	if queued := mgr.QueuedJobs(); len(queued) != 0 {
 		t.Fatalf("expected QueuedJobs empty after disconnect auto-cancel, got %+v", queued)

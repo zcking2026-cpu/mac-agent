@@ -178,7 +178,9 @@ func (i *Installer) Install(ctx context.Context, req protocol.EnvInstallRequest)
 	})
 	if startErr != nil {
 		outcome := "failed"
-		if errors.Is(startErr, jobs.ErrWorkspaceBusy) {
+		if errors.Is(startErr, jobs.ErrWorkspaceBusy) ||
+			errors.Is(startErr, jobs.ErrConcurrencyBusy) ||
+			errors.Is(startErr, jobs.ErrQueueFull) {
 			outcome = "conflict"
 		}
 		i.logAudit(security.AuditEntry{

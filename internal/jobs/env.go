@@ -10,8 +10,89 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
+
+// EnvStore manages a thread-safe, dynamically refreshable hydrated execution environment.
+type EnvStore struct {
+	refreshMu sync.Mutex
+	mu        sync.RWMutex
+	extraPath []string
+	extraEnv  map[string]string
+	env       []string
+}
+
+// NewEnvStore constructs an EnvStore initialized with HydrateEnv(extraPath, extraEnv).
+func NewEnvStore(extraPath []string, extraEnv map[string]string) *EnvStore {
+	var pathCopy []string
+	if len(extraPath) > 0 {
+		pathCopy = make([]string, len(extraPath))
+		copy(pathCopy, extraPath)
+	}
+	var envCopy map[string]string
+	if len(extraEnv) > 0 {
+		envCopy = make(map[string]string, len(extraEnv))
+		for k, v := range extraEnv {
+			envCopy[k] = v
+		}
+	}
+	return &EnvStore{
+		extraPath: pathCopy,
+		extraEnv:  envCopy,
+		env:       HydrateEnv(pathCopy, envCopy),
+	}
+}
+
+// Snapshot returns a defensive copy of the current hydrated environment slice.
+func (s *EnvStore) Snapshot() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.env) == 0 {
+		return nil
+	}
+	out := make([]string, len(s.env))
+	copy(out, s.env)
+	return out
+}
+
+// Refresh re-hydrates the execution environment (including login-shell PATH on macOS),
+// atomically updates the store, and returns a defensive copy of the refreshed slice.
+func (s *EnvStore) Refresh() []string {
+	if s == nil {
+		return nil
+	}
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+
+	fresh := HydrateEnv(s.extraPath, s.extraEnv)
+
+	s.mu.Lock()
+	s.env = fresh
+	s.mu.Unlock()
+
+	out := make([]string, len(fresh))
+	copy(out, fresh)
+	return out
+}
+
+// SetForTest replaces the stored environment slice directly (intended for deterministic tests).
+func (s *EnvStore) SetForTest(env []string) {
+	if s == nil {
+		return
+	}
+	var copied []string
+	if len(env) > 0 {
+		copied = make([]string, len(env))
+		copy(copied, env)
+	}
+	s.mu.Lock()
+	s.env = copied
+	s.mu.Unlock()
+}
 
 var standardMacPriorityPaths = []string{
 	"/opt/homebrew/bin",
@@ -329,4 +410,65 @@ func envMapToSortedSlice(vars map[string]string) []string {
 		out = append(out, k+"="+vars[k])
 	}
 	return out
+}
+
+func resolveBinaryInEnv(name string, env []string) string {
+	if name == "" || strings.ContainsAny(name, `/\`) || len(env) == 0 {
+		return name
+	}
+	var pathVal, pathExtVal string
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(k, "PATH") {
+			pathVal = v
+		} else if runtime.GOOS == "windows" && strings.EqualFold(k, "PATHEXT") {
+			pathExtVal = v
+		}
+	}
+	if pathVal == "" {
+		return name
+	}
+
+	if runtime.GOOS == "windows" {
+		exts := []string{""}
+		if !strings.Contains(name, ".") {
+			if pathExtVal == "" {
+				pathExtVal = ".COM;.EXE;.BAT;.CMD"
+			}
+			for _, ext := range strings.Split(pathExtVal, ";") {
+				ext = strings.TrimSpace(ext)
+				if ext != "" {
+					exts = append(exts, ext)
+				}
+			}
+		}
+		for _, dir := range filepath.SplitList(pathVal) {
+			dir = strings.TrimSpace(dir)
+			if dir == "" {
+				continue
+			}
+			for _, ext := range exts {
+				cand := filepath.Join(dir, name+ext)
+				if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+					return cand
+				}
+			}
+		}
+		return name
+	}
+
+	for _, dir := range filepath.SplitList(pathVal) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, name)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return cand
+		}
+	}
+	return name
 }

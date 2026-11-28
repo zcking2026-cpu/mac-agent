@@ -155,3 +155,74 @@ func TestClientConfigEnvOverrides(t *testing.T) {
 		t.Fatalf("ExecutableGlobs = %v, want %v", overridden.ExecutableGlobs, saved.ExecutableGlobs)
 	}
 }
+
+func TestDaemonConfigV2DefaultsAndExplicitFalse(t *testing.T) {
+	def := DefaultDaemonConfig()
+	if !def.IsHostExecAllowed() {
+		t.Fatalf("IsHostExecAllowed() = false, want true")
+	}
+	if !def.IsEnvInstallAllowed() {
+		t.Fatalf("IsEnvInstallAllowed() = false, want true")
+	}
+	if !def.IsSudoBlocked() {
+		t.Fatalf("IsSudoBlocked() = false, want true")
+	}
+	if def.MaxRecordingSec != 120 {
+		t.Fatalf("MaxRecordingSec = %d, want 120", def.MaxRecordingSec)
+	}
+	if def.RecordingRetentionCount != 20 {
+		t.Fatalf("RecordingRetentionCount = %d, want 20", def.RecordingRetentionCount)
+	}
+	if def.RecordingRetentionDays != 7 {
+		t.Fatalf("RecordingRetentionDays = %d, want 7", def.RecordingRetentionDays)
+	}
+
+	tmpDir := t.TempDir()
+	partialPath := filepath.Join(tmpDir, "partial-v2.json")
+	if err := os.WriteFile(partialPath, []byte(`{"token":"tok"}`), 0o600); err != nil {
+		t.Fatalf("write partial-v2.json: %v", err)
+	}
+	partial, err := LoadDaemonConfig(partialPath)
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig(partial-v2) failed: %v", err)
+	}
+	if !partial.IsHostExecAllowed() || !partial.IsEnvInstallAllowed() || !partial.IsSudoBlocked() {
+		t.Fatalf("expected V2 *bool policies to default true on partial JSON")
+	}
+	if partial.MaxRecordingSec != 120 || partial.RecordingRetentionCount != 20 || partial.RecordingRetentionDays != 7 {
+		t.Fatalf("unexpected V2 defaults on partial JSON: %+v", partial)
+	}
+
+	overridePath := filepath.Join(tmpDir, "override-v2.json")
+	overrideJSON := `{
+  "token": "tok",
+  "allow_host_exec": false,
+  "allow_env_install": false,
+  "block_sudo": false,
+  "max_recording_sec": 999,
+  "recording_retention_count": 50,
+  "recording_retention_days": 14
+}`
+	if err := os.WriteFile(overridePath, []byte(overrideJSON), 0o600); err != nil {
+		t.Fatalf("write override-v2.json: %v", err)
+	}
+	loaded, err := LoadDaemonConfig(overridePath)
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig(override-v2) failed: %v", err)
+	}
+	if loaded.IsHostExecAllowed() {
+		t.Fatalf("IsHostExecAllowed() = true, want false")
+	}
+	if loaded.IsEnvInstallAllowed() {
+		t.Fatalf("IsEnvInstallAllowed() = true, want false")
+	}
+	if loaded.IsSudoBlocked() {
+		t.Fatalf("IsSudoBlocked() = true, want false")
+	}
+	if loaded.MaxRecordingSec != 600 {
+		t.Fatalf("MaxRecordingSec = %d, want clamped 600", loaded.MaxRecordingSec)
+	}
+	if loaded.RecordingRetentionCount != 50 || loaded.RecordingRetentionDays != 14 {
+		t.Fatalf("unexpected recording retention overrides: count=%d days=%d", loaded.RecordingRetentionCount, loaded.RecordingRetentionDays)
+	}
+}

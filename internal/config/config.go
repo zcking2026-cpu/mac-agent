@@ -22,19 +22,49 @@ type TLSConfig struct {
 
 // DaemonConfig holds configuration for mac-agentd on macOS.
 type DaemonConfig struct {
-	ListenAddr        string            `json:"listen_addr"`
-	Token             string            `json:"token"`
-	WorkspaceRoot     string            `json:"workspace_root"`
-	StateDir          string            `json:"state_dir"`
-	MaxArtifactBytes  int64             `json:"max_artifact_bytes"`
-	DefaultTimeoutSec int               `json:"default_timeout_sec"`
-	MaxTimeoutSec     int               `json:"max_timeout_sec"`
-	KeepAwake         bool              `json:"keep_awake"`
-	ExtraPath         []string          `json:"extra_path,omitempty"`
-	ExtraEnv          map[string]string `json:"extra_env,omitempty"`
-	TLS               TLSConfig         `json:"tls"`
-	JobRetentionCount int               `json:"job_retention_count"`
-	JobRetentionDays  int               `json:"job_retention_days"`
+	ListenAddr              string            `json:"listen_addr"`
+	Token                   string            `json:"token"`
+	WorkspaceRoot           string            `json:"workspace_root"`
+	StateDir                string            `json:"state_dir"`
+	MaxArtifactBytes        int64             `json:"max_artifact_bytes"`
+	DefaultTimeoutSec       int               `json:"default_timeout_sec"`
+	MaxTimeoutSec           int               `json:"max_timeout_sec"`
+	KeepAwake               bool              `json:"keep_awake"`
+	ExtraPath               []string          `json:"extra_path,omitempty"`
+	ExtraEnv                map[string]string `json:"extra_env,omitempty"`
+	TLS                     TLSConfig         `json:"tls"`
+	JobRetentionCount       int               `json:"job_retention_count"`
+	JobRetentionDays        int               `json:"job_retention_days"`
+	AllowHostExec           *bool             `json:"allow_host_exec,omitempty"`
+	AllowEnvInstall         *bool             `json:"allow_env_install,omitempty"`
+	BlockSudo               *bool             `json:"block_sudo,omitempty"`
+	MaxRecordingSec         int               `json:"max_recording_sec"`
+	RecordingRetentionCount int               `json:"recording_retention_count"`
+	RecordingRetentionDays  int               `json:"recording_retention_days"`
+}
+
+// IsHostExecAllowed returns whether POST /v1/host/exec is permitted (defaults to true when unset).
+func (c DaemonConfig) IsHostExecAllowed() bool {
+	if c.AllowHostExec == nil {
+		return true
+	}
+	return *c.AllowHostExec
+}
+
+// IsEnvInstallAllowed returns whether POST /v1/env/install is permitted (defaults to true when unset).
+func (c DaemonConfig) IsEnvInstallAllowed() bool {
+	if c.AllowEnvInstall == nil {
+		return true
+	}
+	return *c.AllowEnvInstall
+}
+
+// IsSudoBlocked returns whether privileged escalation commands are blocked daemon-wide (defaults to true when unset).
+func (c DaemonConfig) IsSudoBlocked() bool {
+	if c.BlockSudo == nil {
+		return true
+	}
+	return *c.BlockSudo
 }
 
 // ClientConfig holds configuration for mac-agent-mcp on Windows.
@@ -66,8 +96,11 @@ func DefaultDaemonConfig() DaemonConfig {
 			CertPath: filepath.Join(cfgDir, "cert.pem"),
 			KeyPath:  filepath.Join(cfgDir, "key.pem"),
 		},
-		JobRetentionCount: 100,
-		JobRetentionDays:  7,
+		JobRetentionCount:       100,
+		JobRetentionDays:        7,
+		MaxRecordingSec:         120,
+		RecordingRetentionCount: 20,
+		RecordingRetentionDays:  7,
 	}
 }
 
@@ -115,6 +148,11 @@ func LoadDaemonConfig(path string) (DaemonConfig, error) {
 	cfg.StateDir = expandHome(cfg.StateDir)
 	cfg.TLS.CertPath = expandHome(cfg.TLS.CertPath)
 	cfg.TLS.KeyPath = expandHome(cfg.TLS.KeyPath)
+	if cfg.MaxRecordingSec <= 0 {
+		cfg.MaxRecordingSec = 120
+	} else if cfg.MaxRecordingSec > 600 {
+		cfg.MaxRecordingSec = 600
+	}
 	return cfg, nil
 }
 

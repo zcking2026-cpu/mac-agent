@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -535,6 +536,10 @@ func TestHelperProcess(t *testing.T) {
 		return
 	}
 	fmt.Fprintf(os.Stdout, "BASE=%s|CHILD=%s", os.Getenv("SIM_TEST_BASE"), os.Getenv("SIMCTL_CHILD_MODE"))
+	if os.Getenv("SIM_TEST_ECHO_STDIN") == "1" {
+		b, _ := io.ReadAll(os.Stdin)
+		fmt.Fprintf(os.Stdout, "|STDIN=%s", string(b))
+	}
 	fmt.Fprintf(os.Stderr, "helper-stderr")
 	if os.Getenv("SIM_TEST_FAIL") == "1" {
 		os.Exit(2)
@@ -580,5 +585,54 @@ func TestOSCommandRunnerCapturesOutputAndMergesEnv(t *testing.T) {
 	}
 	if string(stderr) != "helper-stderr" {
 		t.Fatalf("expected stderr on failure, got %q", string(stderr))
+	}
+}
+
+func TestOSCommandRunnerEnvProviderAndStdin(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dynamicVal := "v1-env"
+	runner := NewOSCommandRunner([]string{"SIM_TEST_BASE=stale-static"})
+	runner.EnvProvider = func() []string {
+		return []string{
+			"GO_WANT_HELPER_PROCESS=1",
+			"SIM_TEST_BASE=" + dynamicVal,
+		}
+	}
+
+	var stdinRunner StdinCommandRunner = runner
+	stdout, stderr, err := stdinRunner.RunWithStdin(
+		context.Background(),
+		strings.NewReader("hello-from-stdin-你好"),
+		map[string]string{
+			"SIMCTL_CHILD_MODE":   "dynamic",
+			"SIM_TEST_ECHO_STDIN": "1",
+		},
+		exe,
+		"-test.run=^TestHelperProcess$",
+	)
+	if err != nil {
+		t.Fatalf("RunWithStdin v1 failed: %v (stderr=%q)", err, string(stderr))
+	}
+	if got, want := string(stdout), "BASE=v1-env|CHILD=dynamic|STDIN=hello-from-stdin-你好"; got != want {
+		t.Fatalf("stdout = %q, want %q", got, want)
+	}
+
+	dynamicVal = "v2-env"
+	stdout, stderr, err = stdinRunner.RunWithStdin(
+		context.Background(),
+		nil,
+		map[string]string{"SIMCTL_CHILD_MODE": "refreshed"},
+		exe,
+		"-test.run=^TestHelperProcess$",
+	)
+	if err != nil {
+		t.Fatalf("RunWithStdin v2 failed: %v (stderr=%q)", err, string(stderr))
+	}
+	if got, want := string(stdout), "BASE=v2-env|CHILD=refreshed"; got != want {
+		t.Fatalf("stdout = %q, want %q", got, want)
 	}
 }

@@ -3,6 +3,7 @@ package jobs
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -62,6 +63,19 @@ func (l *LockManager) TryAcquire(workspaceID string, info protocol.BlockingInfo)
 	if err := security.ValidateWorkspaceID(workspaceID); err != nil {
 		return nil, err
 	}
+	return l.tryAcquire(workspaceID, info)
+}
+
+// TryAcquireLock attempts to acquire an exclusive lock on an arbitrary safe lock key
+// (such as synthetic host keys "__host_install__" or "__host_exec__") without blocking.
+func (l *LockManager) TryAcquireLock(key string, info protocol.BlockingInfo) (release func(), err error) {
+	if err := validateLockKey(key); err != nil {
+		return nil, err
+	}
+	return l.tryAcquire(key, info)
+}
+
+func (l *LockManager) tryAcquire(key string, info protocol.BlockingInfo) (release func(), err error) {
 	if info.StartedAt.IsZero() {
 		info.StartedAt = time.Now().UTC()
 	}
@@ -72,24 +86,41 @@ func (l *LockManager) TryAcquire(workspaceID string, info protocol.BlockingInfo)
 		l.locks = make(map[string]*lockEntry)
 	}
 
-	if existing, busy := l.locks[workspaceID]; busy {
+	if existing, busy := l.locks[key]; busy {
 		return nil, &WorkspaceBusyError{
-			WorkspaceID: workspaceID,
+			WorkspaceID: key,
 			Blocking:    existing.info,
 		}
 	}
 
 	entry := &lockEntry{info: info}
-	l.locks[workspaceID] = entry
+	l.locks[key] = entry
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			l.mu.Lock()
-			if l.locks[workspaceID] == entry {
-				delete(l.locks, workspaceID)
+			if l.locks[key] == entry {
+				delete(l.locks, key)
 			}
 			l.mu.Unlock()
 		})
 	}, nil
+}
+
+func validateLockKey(key string) error {
+	if strings.HasPrefix(key, "__") {
+		if len(key) < 3 || len(key) > 128 || strings.Contains(key, "..") {
+			return fmt.Errorf("invalid lock key %q", key)
+		}
+		for i := 0; i < len(key); i++ {
+			c := key[i]
+			isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+			if !isAlphaNum && c != '-' && c != '_' && c != '.' {
+				return fmt.Errorf("invalid lock key %q", key)
+			}
+		}
+		return nil
+	}
+	return security.ValidateWorkspaceID(key)
 }

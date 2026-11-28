@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -27,10 +28,22 @@ type EnvCommandRunner interface {
 	RunWithEnv(ctx context.Context, extraEnv map[string]string, name string, args ...string) (stdout, stderr []byte, err error)
 }
 
+// StdinCommandRunner extends CommandRunner with stdin input and per-invocation env overrides.
+type StdinCommandRunner interface {
+	CommandRunner
+	RunWithStdin(ctx context.Context, stdin io.Reader, extraEnv map[string]string, name string, args ...string) (stdout, stderr []byte, err error)
+}
+
 // OSCommandRunner executes commands on the host OS via os/exec.CommandContext.
 type OSCommandRunner struct {
-	BaseEnv []string
+	BaseEnv     []string
+	EnvProvider func() []string
 }
+
+var (
+	_ EnvCommandRunner   = (*OSCommandRunner)(nil)
+	_ StdinCommandRunner = (*OSCommandRunner)(nil)
+)
 
 // ExecCommandRunner is an alias for OSCommandRunner.
 type ExecCommandRunner = OSCommandRunner
@@ -51,19 +64,38 @@ func (r *OSCommandRunner) Run(ctx context.Context, name string, args ...string) 
 	return r.RunWithEnv(ctx, nil, name, args...)
 }
 
-// RunWithEnv executes name with args, merging extraEnv on top of BaseEnv (or os.Environ() when BaseEnv is empty).
+// RunWithEnv executes name with args, merging extraEnv on top of EnvProvider/BaseEnv (or os.Environ()).
 func (r *OSCommandRunner) RunWithEnv(ctx context.Context, extraEnv map[string]string, name string, args ...string) ([]byte, []byte, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	if len(r.BaseEnv) > 0 || len(extraEnv) > 0 {
-		base := r.BaseEnv
+	return r.RunWithStdin(ctx, nil, extraEnv, name, args...)
+}
+
+// RunWithStdin executes name with args, optionally piping stdin and merging extraEnv on top of
+// EnvProvider (when set) or BaseEnv (or os.Environ() when both are empty).
+func (r *OSCommandRunner) RunWithStdin(ctx context.Context, stdin io.Reader, extraEnv map[string]string, name string, args ...string) ([]byte, []byte, error) {
+	base := r.BaseEnv
+	if r.EnvProvider != nil {
+		base = r.EnvProvider()
+	}
+
+	var mergedEnv []string
+	if len(base) > 0 || len(extraEnv) > 0 {
 		if len(base) == 0 {
 			base = os.Environ()
 		}
-		merged, err := mergeCommandEnv(base, extraEnv)
+		var err error
+		mergedEnv, err = mergeCommandEnv(base, extraEnv)
 		if err != nil {
 			return nil, nil, err
 		}
-		cmd.Env = merged
+	}
+
+	resolvedName := resolveBinaryInEnv(name, mergedEnv)
+	cmd := exec.CommandContext(ctx, resolvedName, args...)
+	if len(mergedEnv) > 0 {
+		cmd.Env = mergedEnv
+	}
+	if stdin != nil {
+		cmd.Stdin = stdin
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -71,6 +103,67 @@ func (r *OSCommandRunner) RunWithEnv(ctx context.Context, extraEnv map[string]st
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	return stdout.Bytes(), stderr.Bytes(), err
+}
+
+func resolveBinaryInEnv(name string, env []string) string {
+	if name == "" || strings.ContainsAny(name, `/\`) || len(env) == 0 {
+		return name
+	}
+	var pathVal, pathExtVal string
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(k, "PATH") {
+			pathVal = v
+		} else if runtime.GOOS == "windows" && strings.EqualFold(k, "PATHEXT") {
+			pathExtVal = v
+		}
+	}
+	if pathVal == "" {
+		return name
+	}
+
+	if runtime.GOOS == "windows" {
+		exts := []string{""}
+		if !strings.Contains(name, ".") {
+			if pathExtVal == "" {
+				pathExtVal = ".COM;.EXE;.BAT;.CMD"
+			}
+			for _, ext := range strings.Split(pathExtVal, ";") {
+				ext = strings.TrimSpace(ext)
+				if ext != "" {
+					exts = append(exts, ext)
+				}
+			}
+		}
+		for _, dir := range filepath.SplitList(pathVal) {
+			dir = strings.TrimSpace(dir)
+			if dir == "" {
+				continue
+			}
+			for _, ext := range exts {
+				cand := filepath.Join(dir, name+ext)
+				if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+					return cand
+				}
+			}
+		}
+		return name
+	}
+
+	for _, dir := range filepath.SplitList(pathVal) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, name)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return cand
+		}
+	}
+	return name
 }
 
 func mergeCommandEnv(base []string, extra map[string]string) ([]string, error) {

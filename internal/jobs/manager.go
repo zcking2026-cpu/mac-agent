@@ -80,6 +80,21 @@ func (w *jobLogWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// HostJobRequest configures a host-scoped (non-workspace) job such as environment
+// dependency installation, host diagnostics, or streaming devicectl console logs.
+type HostJobRequest struct {
+	LockKey        string
+	Exclusive      bool
+	Cwd            string
+	Command        string
+	Argv           []string
+	Env            map[string]string
+	TimeoutSec     int
+	WaitMs         int
+	NonInteractive bool
+	OnSuccess      func()
+}
+
 // Manager orchestrates remote Mac job execution, workspace locking, timeout/cancellation,
 // persistent UTF-8 log streaming, and log retention pruning.
 type Manager struct {
@@ -88,6 +103,8 @@ type Manager struct {
 	jobsDir           string
 	locks             *LockManager
 	baseEnv           []string
+	envStore          *EnvStore
+	allowSudo         atomic.Bool
 	defaultTimeoutSec int
 	maxTimeoutSec     int
 	retentionCount    int
@@ -142,6 +159,68 @@ func NewManager(
 	}
 }
 
+// SetEnvStore configures a dynamic EnvStore read by subsequent workspace and host jobs.
+func (m *Manager) SetEnvStore(store *EnvStore) {
+	m.mu.Lock()
+	m.envStore = store
+	m.mu.Unlock()
+}
+
+// SetBlockSudo configures whether privilege escalation commands (sudo/su/doas/osascript
+// with administrator privileges) are rejected across Start and StartHostJob.
+func (m *Manager) SetBlockSudo(block bool) {
+	m.allowSudo.Store(!block)
+}
+
+func (m *Manager) isSudoBlocked() bool {
+	return !m.allowSudo.Load()
+}
+
+func (m *Manager) currentBaseEnv() []string {
+	m.mu.Lock()
+	store := m.envStore
+	m.mu.Unlock()
+	if store != nil {
+		if snap := store.Snapshot(); len(snap) > 0 {
+			return snap
+		}
+	}
+	return m.baseEnv
+}
+
+type jobLaunchSpec struct {
+	scopeID    string
+	lockKey    string
+	lockKind   string
+	exclusive  bool
+	cwd        string
+	command    string
+	argv       []string
+	cmdDisplay string
+	env        map[string]string
+	timeoutSec int
+	waitMs     int
+	onSuccess  func()
+}
+
+func validateJobCommand(command string, argv []string) (string, error) {
+	hasCmd := strings.TrimSpace(command) != ""
+	hasArgv := len(argv) > 0
+	if !hasCmd && !hasArgv {
+		return "", errors.New("either command or argv is required")
+	}
+	if hasCmd && hasArgv {
+		return "", errors.New("command and argv are mutually exclusive")
+	}
+	if hasArgv && strings.TrimSpace(argv[0]) == "" {
+		return "", errors.New("argv[0] must not be empty")
+	}
+	if hasArgv {
+		return strings.Join(argv, " "), nil
+	}
+	return command, nil
+}
+
 // Start validates workspace containment, enforces fail-fast exclusive workspace locking,
 // launches the command, and performs hybrid waiting up to req.WaitMs (capped at 30000 ms).
 func (m *Manager) Start(ctx context.Context, req protocol.JobStartRequest) (protocol.JobInfo, error) {
@@ -155,16 +234,14 @@ func (m *Manager) Start(ctx context.Context, req protocol.JobStartRequest) (prot
 		return protocol.JobInfo{}, err
 	}
 
-	hasCmd := strings.TrimSpace(req.Command) != ""
-	hasArgv := len(req.Argv) > 0
-	if !hasCmd && !hasArgv {
-		return protocol.JobInfo{}, errors.New("either command or argv is required")
+	cmdDisplay, err := validateJobCommand(req.Command, req.Argv)
+	if err != nil {
+		return protocol.JobInfo{}, err
 	}
-	if hasCmd && hasArgv {
-		return protocol.JobInfo{}, errors.New("command and argv are mutually exclusive")
-	}
-	if hasArgv && strings.TrimSpace(req.Argv[0]) == "" {
-		return protocol.JobInfo{}, errors.New("argv[0] must not be empty")
+	if m.isSudoBlocked() {
+		if err := CheckSudoBlocked(req.Command, req.Argv); err != nil {
+			return protocol.JobInfo{}, err
+		}
 	}
 
 	wsDir, err := security.ResolveContainedPath(m.workspaceRoot, req.WorkspaceID)
@@ -191,11 +268,100 @@ func (m *Manager) Start(ctx context.Context, req protocol.JobStartRequest) (prot
 		}
 	}
 
+	return m.startJobInternal(ctx, jobLaunchSpec{
+		scopeID:    req.WorkspaceID,
+		lockKey:    req.WorkspaceID,
+		lockKind:   "job",
+		exclusive:  req.IsExclusive(),
+		cwd:        cwd,
+		command:    req.Command,
+		argv:       req.Argv,
+		cmdDisplay: cmdDisplay,
+		env:        req.Env,
+		timeoutSec: req.TimeoutSec,
+		waitMs:     req.WaitMs,
+	})
+}
+
+// StartHostJob launches a host-scoped (non-workspace) job reusing the Manager's lock, log,
+// timeout, cancellation, and retention engine, enforcing BlockSudo and optional NonInteractive env.
+func (m *Manager) StartHostJob(ctx context.Context, req HostJobRequest) (protocol.JobInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return protocol.JobInfo{}, err
+	}
+	if strings.TrimSpace(m.stateDir) == "" {
+		return protocol.JobInfo{}, errors.New("job manager stateDir is required")
+	}
+
+	cmdDisplay, err := validateJobCommand(req.Command, req.Argv)
+	if err != nil {
+		return protocol.JobInfo{}, err
+	}
+	if m.isSudoBlocked() {
+		if err := CheckSudoBlocked(req.Command, req.Argv); err != nil {
+			return protocol.JobInfo{}, err
+		}
+	}
+
+	lockKey := strings.TrimSpace(req.LockKey)
+	if lockKey == "" {
+		lockKey = "__host_exec__"
+	}
+	if err := validateLockKey(lockKey); err != nil {
+		return protocol.JobInfo{}, err
+	}
+
+	cwd := strings.TrimSpace(req.Cwd)
+	if cwd == "" {
+		if home, herr := os.UserHomeDir(); herr == nil && strings.TrimSpace(home) != "" {
+			cwd = home
+		} else {
+			cwd = "."
+		}
+	} else {
+		dirInfo, statErr := os.Stat(cwd)
+		if statErr != nil {
+			return protocol.JobInfo{}, fmt.Errorf("cwd %q: %w", cwd, statErr)
+		}
+		if !dirInfo.IsDir() {
+			return protocol.JobInfo{}, fmt.Errorf("cwd %q is not a directory", cwd)
+		}
+	}
+
+	envOverrides := req.Env
+	if req.NonInteractive {
+		envOverrides = make(map[string]string, len(req.Env)+4)
+		for k, v := range req.Env {
+			envOverrides[k] = v
+		}
+		envOverrides["NONINTERACTIVE"] = "1"
+		envOverrides["CI"] = "1"
+		envOverrides["HOMEBREW_NO_AUTO_UPDATE"] = "1"
+		envOverrides["GIT_TERMINAL_PROMPT"] = "0"
+	}
+
+	return m.startJobInternal(ctx, jobLaunchSpec{
+		scopeID:    lockKey,
+		lockKey:    lockKey,
+		lockKind:   "host_job",
+		exclusive:  req.Exclusive,
+		cwd:        cwd,
+		command:    req.Command,
+		argv:       req.Argv,
+		cmdDisplay: cmdDisplay,
+		env:        envOverrides,
+		timeoutSec: req.TimeoutSec,
+		waitMs:     req.WaitMs,
+		onSuccess:  req.OnSuccess,
+	})
+}
+
+func (m *Manager) startJobInternal(ctx context.Context, spec jobLaunchSpec) (protocol.JobInfo, error) {
 	if err := os.MkdirAll(m.jobsDir, 0o755); err != nil {
 		return protocol.JobInfo{}, fmt.Errorf("create jobs dir %q: %w", m.jobsDir, err)
 	}
 
-	timeoutSec := req.TimeoutSec
+	timeoutSec := spec.timeoutSec
 	if timeoutSec <= 0 {
 		timeoutSec = m.defaultTimeoutSec
 	}
@@ -203,7 +369,7 @@ func (m *Manager) Start(ctx context.Context, req protocol.JobStartRequest) (prot
 		timeoutSec = m.maxTimeoutSec
 	}
 
-	waitMs := req.WaitMs
+	waitMs := spec.waitMs
 	if waitMs < 0 {
 		waitMs = 0
 	}
@@ -211,21 +377,16 @@ func (m *Manager) Start(ctx context.Context, req protocol.JobStartRequest) (prot
 		waitMs = maxWaitMs
 	}
 
-	cmdDisplay := req.Command
-	if hasArgv {
-		cmdDisplay = strings.Join(req.Argv, " ")
-	}
-
 	startedAt := time.Now().UTC()
 	jobID := m.nextJobID(startedAt)
 
 	release := func() {}
-	if req.IsExclusive() {
+	if spec.exclusive {
 		var lockErr error
-		release, lockErr = m.locks.TryAcquire(req.WorkspaceID, protocol.BlockingInfo{
-			BlockingKind:  "job",
+		release, lockErr = m.locks.TryAcquireLock(spec.lockKey, protocol.BlockingInfo{
+			BlockingKind:  spec.lockKind,
 			BlockingJobID: jobID,
-			Command:       cmdDisplay,
+			Command:       spec.cmdDisplay,
 			StartedAt:     startedAt,
 		})
 		if lockErr != nil {
@@ -237,8 +398,8 @@ func (m *Manager) Start(ctx context.Context, req protocol.JobStartRequest) (prot
 	job := &jobRecord{
 		info: protocol.JobInfo{
 			JobID:       jobID,
-			WorkspaceID: req.WorkspaceID,
-			Command:     cmdDisplay,
+			WorkspaceID: spec.scopeID,
+			Command:     spec.cmdDisplay,
 			Status:      protocol.JobRunning,
 			StartedAt:   startedAt,
 		},
@@ -283,9 +444,11 @@ func (m *Manager) Start(ctx context.Context, req protocol.JobStartRequest) (prot
 	job.logFile = logFile
 	job.mu.Unlock()
 
-	cmd := buildCommand(req.Command, req.Argv)
-	cmd.Dir = cwd
-	cmd.Env = mergeJobEnv(m.baseEnv, req.Env)
+	mergedEnv := mergeJobEnv(m.currentBaseEnv(), spec.env)
+	cmd := buildCommandWithEnv(spec.command, spec.argv, mergedEnv)
+	cmd.Dir = spec.cwd
+	cmd.Env = mergedEnv
+	cmd.Stdin = nil
 	configureCmd(cmd)
 	writer := &jobLogWriter{job: job}
 	cmd.Stdout = writer
@@ -296,7 +459,7 @@ func (m *Manager) Start(ctx context.Context, req protocol.JobStartRequest) (prot
 		return protocol.JobInfo{}, fmt.Errorf("start command: %w", err)
 	}
 
-	go m.superviseJob(job, cmd, timeoutSec, release)
+	go m.superviseJob(job, cmd, timeoutSec, release, spec.onSuccess)
 
 	if waitMs > 0 {
 		timer := time.NewTimer(time.Duration(waitMs) * time.Millisecond)
@@ -540,7 +703,7 @@ func (m *Manager) readLogsAttempt(
 	}, notifyCh, finished, false, grew, nil
 }
 
-func (m *Manager) superviseJob(job *jobRecord, cmd *exec.Cmd, timeoutSec int, release func()) {
+func (m *Manager) superviseJob(job *jobRecord, cmd *exec.Cmd, timeoutSec int, release func(), onSuccess func()) {
 	waitErrCh := make(chan error, 1)
 	go func() {
 		err := cmd.Wait()
@@ -592,6 +755,10 @@ func (m *Manager) superviseJob(job *jobRecord, cmd *exec.Cmd, timeoutSec int, re
 		durationMs = 0
 	}
 	job.mu.Unlock()
+
+	if finalStatus == protocol.JobSucceeded && exitCode == 0 && onSuccess != nil {
+		onSuccess()
+	}
 
 	// Release workspace lock and prune old logs before signalling job completion so callers
 	// observing completion can immediately start a new exclusive job or inspect retained logs.
@@ -798,9 +965,10 @@ func (m *Manager) nextJobID(startedAt time.Time) string {
 	return fmt.Sprintf("job-%020d-%06d-%s", startedAt.UnixNano(), seq, hex.EncodeToString(b[:]))
 }
 
-func buildCommand(command string, argv []string) *exec.Cmd {
+func buildCommandWithEnv(command string, argv []string, env []string) *exec.Cmd {
 	if len(argv) > 0 {
-		return exec.Command(argv[0], argv[1:]...)
+		exe := resolveBinaryInEnv(argv[0], env)
+		return exec.Command(exe, argv[1:]...)
 	}
 	if runtime.GOOS == "windows" {
 		return exec.Command("cmd", "/C", command)

@@ -1,0 +1,95 @@
+package jobs
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/mac-agent/mac-agent/internal/protocol"
+	"github.com/mac-agent/mac-agent/internal/security"
+)
+
+// ErrWorkspaceBusy indicates an exclusive workspace lock is already held by another job or sync.
+var ErrWorkspaceBusy = errors.New("workspace busy")
+
+// WorkspaceBusyError wraps ErrWorkspaceBusy with structured metadata about the active lock holder.
+type WorkspaceBusyError struct {
+	WorkspaceID string
+	Blocking    protocol.BlockingInfo
+}
+
+func (e *WorkspaceBusyError) Error() string {
+	if e.Blocking.BlockingJobID != "" {
+		return fmt.Sprintf(
+			"workspace %q busy: %s %s (%s)",
+			e.WorkspaceID,
+			e.Blocking.BlockingKind,
+			e.Blocking.BlockingJobID,
+			e.Blocking.Command,
+		)
+	}
+	if e.Blocking.Command != "" {
+		return fmt.Sprintf("workspace %q busy: %s (%s)", e.WorkspaceID, e.Blocking.BlockingKind, e.Blocking.Command)
+	}
+	return fmt.Sprintf("workspace %q busy: %s", e.WorkspaceID, e.Blocking.BlockingKind)
+}
+
+func (e *WorkspaceBusyError) Unwrap() error {
+	return ErrWorkspaceBusy
+}
+
+type lockEntry struct {
+	info protocol.BlockingInfo
+}
+
+// LockManager enforces non-blocking fail-fast exclusive locks per workspace ID.
+type LockManager struct {
+	mu    sync.Mutex
+	locks map[string]*lockEntry
+}
+
+// NewLockManager constructs a LockManager for coordinating exclusive workspace access.
+func NewLockManager() *LockManager {
+	return &LockManager{
+		locks: make(map[string]*lockEntry),
+	}
+}
+
+// TryAcquire attempts to acquire an exclusive lock on workspaceID without blocking.
+// If workspaceID is already locked, it returns a *WorkspaceBusyError wrapping ErrWorkspaceBusy.
+func (l *LockManager) TryAcquire(workspaceID string, info protocol.BlockingInfo) (release func(), err error) {
+	if err := security.ValidateWorkspaceID(workspaceID); err != nil {
+		return nil, err
+	}
+	if info.StartedAt.IsZero() {
+		info.StartedAt = time.Now().UTC()
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.locks == nil {
+		l.locks = make(map[string]*lockEntry)
+	}
+
+	if existing, busy := l.locks[workspaceID]; busy {
+		return nil, &WorkspaceBusyError{
+			WorkspaceID: workspaceID,
+			Blocking:    existing.info,
+		}
+	}
+
+	entry := &lockEntry{info: info}
+	l.locks[workspaceID] = entry
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			if l.locks[workspaceID] == entry {
+				delete(l.locks, workspaceID)
+			}
+			l.mu.Unlock()
+		})
+	}, nil
+}

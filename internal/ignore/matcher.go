@@ -169,23 +169,33 @@ func (m *Matcher) ShouldIgnore(relPOSIX string, isDir bool) bool {
 		prefix := norm[:i]
 		prefixIsDir := isDir || i < len(norm)
 
-		lastIdx, lastNegated, lastAnchored, matched := m.lastMatch(prefix, prefixIsDir)
-		if matched {
-			if !lastNegated {
-				if !ignored || lastIdx > ignoredAt {
+		for idx, cr := range m.compiled {
+			if !cr.rule.Negated && ignored && idx <= ignoredAt {
+				continue
+			}
+			if cr.rule.Negated && !ignored {
+				continue
+			}
+			if !ruleMatches(cr, prefix, prefixIsDir) {
+				continue
+			}
+			if !cr.rule.Negated {
+				if !ignored {
 					ignored = true
-					ignoredAt = lastIdx
+					ignoredAt = idx
 					ignoredLevel = level
+				} else {
+					// Preserve the shallowest unpierced ignoredLevel so a deeper exclude does not
+					// let a later unanchored negation at the deeper level pierce an excluded ancestor.
+					ignoredAt = idx
 				}
-			} else {
+			} else if idx > ignoredAt && (ignoredLevel == level || cr.rule.Anchored) {
 				// An unanchored negation (e.g., !.env) can override an exclusion at the same path
 				// level, but only an anchored force-include (e.g., !build/keep.txt) can pierce
 				// an already-excluded ancestor directory.
-				if ignored && lastIdx > ignoredAt && (ignoredLevel == level || lastAnchored) {
-					ignored = false
-					ignoredAt = -1
-					ignoredLevel = -1
-				}
+				ignored = false
+				ignoredAt = -1
+				ignoredLevel = -1
 			}
 		}
 		level++
@@ -225,24 +235,18 @@ func (m *Matcher) HasForceIncludeUnder(relDirPOSIX string) bool {
 		if !cr.rule.Negated || idx <= maxExcludeIdx {
 			continue
 		}
-		if ruleMatches(cr, normDir, true) {
-			return true
+		if cr.rule.Anchored {
+			if ruleMatches(cr, normDir, true) || canMatchDescendant(cr, normDir) {
+				return true
+			}
+			continue
 		}
-		if cr.rule.Anchored && canMatchDescendant(cr, normDir) {
+		// Unanchored negations can only keep normDir included when no ancestor remains excluded.
+		if ruleMatches(cr, normDir, true) && !m.ShouldIgnore(normDir, true) {
 			return true
 		}
 	}
 	return false
-}
-
-func (m *Matcher) lastMatch(relPOSIX string, isDir bool) (idx int, negated bool, anchored bool, ok bool) {
-	for i := len(m.compiled) - 1; i >= 0; i-- {
-		cr := m.compiled[i]
-		if ruleMatches(cr, relPOSIX, isDir) {
-			return i, cr.rule.Negated, cr.rule.Anchored, true
-		}
-	}
-	return -1, false, false, false
 }
 
 func loadDepthOrderedGitignores(

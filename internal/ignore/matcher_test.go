@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/mac-agent/mac-agent/internal/protocol"
 )
 
 func writeTestFile(t *testing.T, root, relPath, content string) {
@@ -248,6 +250,87 @@ func TestHasForceIncludeUnderAndTraversalSafety(t *testing.T) {
 	}
 	if mBlocked.HasForceIncludeUnder("build") {
 		t.Errorf("expected HasForceIncludeUnder(build) == false when build/ is re-excluded later")
+	}
+}
+
+func TestAncestorExclusionAndUnanchoredNegationPrecedence(t *testing.T) {
+	// 4-rule interaction:
+	// 0: build/             (excludes build at level 0)
+	// 1: !build/sub/keep.txt (anchored force-include inside build/sub)
+	// 2: build/sub/         (later exclude at level 1 defeats rule 1)
+	// 3: !sub/              (unanchored negation at level 1 must NOT pierce excluded build/)
+	m := NewMatcherFromRules([]protocol.IgnoreRule{
+		{Pattern: "build", DirOnly: true},
+		{Pattern: "build/sub/keep.txt", Negated: true, Anchored: true},
+		{Pattern: "build/sub", DirOnly: true, Anchored: true},
+		{Pattern: "sub", Negated: true, DirOnly: true},
+	})
+
+	cases := []struct {
+		path   string
+		isDir  bool
+		ignore bool
+	}{
+		{path: "build", isDir: true, ignore: true},
+		{path: "build/sub", isDir: true, ignore: true},
+		{path: "build/sub/keep.txt", isDir: false, ignore: true},
+		{path: "build/sub/other.txt", isDir: false, ignore: true},
+	}
+	for _, tc := range cases {
+		if got := m.ShouldIgnore(tc.path, tc.isDir); got != tc.ignore {
+			t.Errorf("ShouldIgnore(%q, %v) = %v, want %v", tc.path, tc.isDir, got, tc.ignore)
+		}
+	}
+	if m.HasForceIncludeUnder("build/sub") {
+		t.Errorf("HasForceIncludeUnder(build/sub) = true, want false")
+	}
+
+	// Verify equivalent layering via LoadMatcher (DefaultExcludes -> .macagentignore -> ExtraExcludes -> ExtraIncludes).
+	ws := t.TempDir()
+	writeTestFile(t, ws, ".macagentignore", "!build/sub/keep.txt\n")
+	mLoaded, err := LoadMatcher(ws, Options{
+		ExtraExcludes: []string{"build/sub/"},
+		ExtraIncludes: []string{"sub/"},
+	})
+	if err != nil {
+		t.Fatalf("LoadMatcher: %v", err)
+	}
+	if !mLoaded.ShouldIgnore("build/sub/keep.txt", false) {
+		t.Errorf("LoadMatcher ShouldIgnore(build/sub/keep.txt, false) = false, want true")
+	}
+	if mLoaded.HasForceIncludeUnder("build/sub") {
+		t.Errorf("LoadMatcher HasForceIncludeUnder(build/sub) = true, want false")
+	}
+
+	// When a later anchored negation overrides both build/ and build/sub/, it must succeed.
+	mAnchoredWin := NewMatcherFromRules([]protocol.IgnoreRule{
+		{Pattern: "build", DirOnly: true},
+		{Pattern: "build/sub", DirOnly: true, Anchored: true},
+		{Pattern: "build/sub", Negated: true, DirOnly: true, Anchored: true},
+	})
+	if mAnchoredWin.ShouldIgnore("build/sub/keep.txt", false) {
+		t.Errorf("anchored !build/sub/ ShouldIgnore(build/sub/keep.txt, false) = true, want false")
+	}
+	if !mAnchoredWin.HasForceIncludeUnder("build/sub") {
+		t.Errorf("anchored !build/sub/ HasForceIncludeUnder(build/sub) = false, want true")
+	}
+
+	// A later anchored file force-include after rule 2 & 3 still overrides build/sub/.
+	mLaterInclude := NewMatcherFromRules([]protocol.IgnoreRule{
+		{Pattern: "build", DirOnly: true},
+		{Pattern: "build/sub/keep.txt", Negated: true, Anchored: true},
+		{Pattern: "build/sub", DirOnly: true, Anchored: true},
+		{Pattern: "sub", Negated: true, DirOnly: true},
+		{Pattern: "build/sub/override.txt", Negated: true, Anchored: true},
+	})
+	if !mLaterInclude.ShouldIgnore("build/sub/keep.txt", false) {
+		t.Errorf("ShouldIgnore(build/sub/keep.txt, false) = false, want true")
+	}
+	if mLaterInclude.ShouldIgnore("build/sub/override.txt", false) {
+		t.Errorf("ShouldIgnore(build/sub/override.txt, false) = true, want false")
+	}
+	if !mLaterInclude.HasForceIncludeUnder("build/sub") {
+		t.Errorf("HasForceIncludeUnder(build/sub) = false, want true")
 	}
 }
 

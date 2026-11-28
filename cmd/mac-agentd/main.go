@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -14,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -23,20 +25,34 @@ import (
 
 	"github.com/mac-agent/mac-agent/internal/config"
 	"github.com/mac-agent/mac-agent/internal/daemon"
+	"github.com/mac-agent/mac-agent/internal/desktop"
+	"github.com/mac-agent/mac-agent/internal/device"
+	"github.com/mac-agent/mac-agent/internal/envmgr"
 	"github.com/mac-agent/mac-agent/internal/jobs"
 	"github.com/mac-agent/mac-agent/internal/protocol"
+	"github.com/mac-agent/mac-agent/internal/recording"
 	"github.com/mac-agent/mac-agent/internal/security"
+	"github.com/mac-agent/mac-agent/internal/signing"
 	"github.com/mac-agent/mac-agent/internal/simulator"
 	"github.com/mac-agent/mac-agent/internal/syncer"
 )
 
-var installLaunchAgentFn = daemon.InstallLaunchAgent
+var (
+	installLaunchAgentFn = daemon.InstallLaunchAgent
+	newSigningManagerFn  = func(configDir, stateDir string, runner simulator.CommandRunner, audit *security.AuditLogger) signing.Manager {
+		return signing.NewExecManager(configDir, stateDir, runner, audit, nil)
+	}
+)
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	return runWithIO(args, os.Stdin, stdout, stderr)
+}
+
+func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printUsage(stdout)
 		return 0
@@ -84,6 +100,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		return 0
+	case "signing":
+		if err := cmdSigning(rest, stdin, stdout, stderr); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		return 0
 	default:
 		fmt.Fprintf(stderr, "unknown subcommand %q\n\n", sub)
 		printUsage(stderr)
@@ -104,6 +126,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  uninstall-service  Unload and remove the LaunchAgent plist")
 	fmt.Fprintln(w, "  doctor             Inspect Mac environment, toolchains, sleep settings, and LaunchAgent")
 	fmt.Fprintln(w, "  status             Query local daemon health and active jobs")
+	fmt.Fprintln(w, "  signing            Manage isolated build keychain certificates (e.g. signing import-cert)")
 }
 
 func cmdInit(args []string, stdout, stderr io.Writer) error {
@@ -258,8 +281,6 @@ func cmdServe(args []string, stderr io.Writer) error {
 		}
 	}
 
-	baseEnv := jobs.HydrateEnv(cfg.ExtraPath, cfg.ExtraEnv)
-
 	stopKeepAwake := func() {}
 	keepAwakeActive := false
 	if cfg.KeepAwake {
@@ -267,22 +288,7 @@ func cmdServe(args []string, stderr io.Writer) error {
 	}
 	defer stopKeepAwake()
 
-	locks := jobs.NewLockManager()
-	store := syncer.NewStore(cfg.WorkspaceRoot, cfg.StateDir)
-	jobMgr := jobs.NewManager(
-		cfg.WorkspaceRoot,
-		cfg.StateDir,
-		locks,
-		baseEnv,
-		cfg.DefaultTimeoutSec,
-		cfg.MaxTimeoutSec,
-		cfg.JobRetentionCount,
-		cfg.JobRetentionDays,
-	)
-	runner := simulator.NewOSCommandRunner(baseEnv)
-	sim := simulator.NewExecSimulatorDriver(runner, "")
-	sys := daemon.NewHostSysInfoProvider(daemon.Version, cfg.WorkspaceRoot, keepAwakeActive, baseEnv)
-	handler := daemon.NewServer(cfg, store, jobMgr, locks, sim, sys)
+	handler := buildDaemonHandler(cfg, *cfgPath, keepAwakeActive)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -536,6 +542,318 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "  - %s [%s] %s (%s)\n", j.JobID, j.WorkspaceID, j.Command, j.Status)
 	}
 	return nil
+}
+
+func buildDaemonHandler(cfg config.DaemonConfig, cfgPath string, keepAwakeActive bool) http.Handler {
+	envStore := jobs.NewEnvStore(cfg.ExtraPath, cfg.ExtraEnv)
+	audit := security.NewAuditLogger(cfg.StateDir)
+	locks := jobs.NewLockManager()
+	store := syncer.NewStore(cfg.WorkspaceRoot, cfg.StateDir)
+
+	jobMgr := jobs.NewManager(
+		cfg.WorkspaceRoot,
+		cfg.StateDir,
+		locks,
+		envStore.Snapshot(),
+		cfg.DefaultTimeoutSec,
+		cfg.MaxTimeoutSec,
+		cfg.JobRetentionCount,
+		cfg.JobRetentionDays,
+	)
+	jobMgr.SetEnvStore(envStore)
+	jobMgr.SetBlockSudo(cfg.IsSudoBlocked())
+
+	runner := &simulator.OSCommandRunner{EnvProvider: envStore.Snapshot}
+	lookupBin := lookupBinaryInEnvStore(envStore)
+
+	sim := simulator.NewExecSimulatorDriver(runner, "")
+	simUI := simulator.NewExecSimUIDriver(runner, lookupBin)
+	simDebug := simulator.NewExecSimDebugDriver(runner)
+	recordings := recording.NewManager(
+		cfg.StateDir,
+		envStore,
+		runner,
+		cfg.MaxRecordingSec,
+		cfg.RecordingRetentionCount,
+		cfg.RecordingRetentionDays,
+	)
+	devices := device.NewExecDriver(cfg.WorkspaceRoot, runner, jobMgr, lookupBin)
+	signingMgr := newSigningManagerFn(resolveConfigDir(cfgPath), cfg.StateDir, runner, audit)
+	desk := desktop.NewExecDriver(cfg.StateDir, resolveResponsibleBinary(), runner)
+
+	desktopProbe := func(ctx context.Context) (protocol.DesktopStatus, bool) {
+		st, err := desk.Status(ctx)
+		if err != nil {
+			return protocol.DesktopStatus{}, false
+		}
+		return st, true
+	}
+	deviceProbe := func(ctx context.Context) (int, int) {
+		devs, err := devices.List(ctx)
+		if err != nil {
+			return 0, 0
+		}
+		var connected, paired int
+		for _, d := range devs {
+			if strings.EqualFold(d.PairingState, "paired") {
+				paired++
+			}
+			if d.ConnectionType != "" && !strings.EqualFold(d.ConnectionType, "none") && !strings.EqualFold(d.ConnectionType, "unavailable") {
+				connected++
+			}
+		}
+		return connected, paired
+	}
+	signingProbe := func(ctx context.Context) protocol.EnvSigningSummary {
+		st, err := signingMgr.Status(ctx)
+		if err != nil {
+			return protocol.EnvSigningSummary{}
+		}
+		return protocol.EnvSigningSummary{
+			IdentitiesCount:              len(st.Identities),
+			BuildKeychainExists:          st.BuildKeychainExists,
+			BuildKeychainUnlocked:        st.BuildKeychainUnlocked,
+			BuildKeychainIdentitiesCount: len(st.BuildKeychainIdentities),
+		}
+	}
+
+	doctor := envmgr.NewDoctor(cfg, envStore, runner, sim, desktopProbe, deviceProbe, signingProbe)
+	installer := envmgr.NewInstaller(cfg, envStore, jobMgr, audit, lookupBin)
+	sys := daemon.NewHostSysInfoProviderWithEnvStore(daemon.Version, cfg.WorkspaceRoot, keepAwakeActive, envStore)
+
+	return daemon.NewServerWithDeps(cfg, store, jobMgr, locks, sim, sys, daemon.V2Deps{
+		EnvStore:   envStore,
+		Audit:      audit,
+		Doctor:     doctor,
+		Installer:  installer,
+		SimUI:      simUI,
+		SimDebug:   simDebug,
+		Recordings: recordings,
+		Devices:    devices,
+		Signing:    signingMgr,
+		Desktop:    desk,
+	})
+}
+
+func cmdSigning(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		printSigningUsage(stderr)
+		return errors.New("signing subcommand is required (e.g. `signing import-cert`)")
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "-h", "--help", "help":
+		printSigningUsage(stdout)
+		return nil
+	case "import-cert":
+		return cmdSigningImportCert(rest, stdin, stdout, stderr)
+	default:
+		printSigningUsage(stderr)
+		return fmt.Errorf("unknown signing subcommand %q", sub)
+	}
+}
+
+func printSigningUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage:")
+	fmt.Fprintln(w, "  mac-agentd signing import-cert --p12 <file> [--profile <file>] [--config <path>]")
+}
+
+func cmdSigningImportCert(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	fsFlags := flag.NewFlagSet("signing import-cert", flag.ContinueOnError)
+	fsFlags.SetOutput(stderr)
+	p12Flag := fsFlags.String("p12", "", "path to .p12 certificate bundle")
+	profileFlag := fsFlags.String("profile", "", "optional path to .mobileprovision file")
+	cfgFlag := fsFlags.String("config", "", "path to daemon.json")
+	if err := fsFlags.Parse(args); err != nil {
+		return err
+	}
+
+	resolvedP12, err := resolveAbsCLIPath(*p12Flag)
+	if err != nil {
+		return err
+	}
+	if resolvedP12 == "" {
+		return errors.New("--p12 path is required")
+	}
+
+	resolvedProfile, err := resolveAbsCLIPath(*profileFlag)
+	if err != nil {
+		return err
+	}
+
+	cfg, err := loadDaemonConfigForSigning(*cfgFlag)
+	if err != nil {
+		return err
+	}
+	configDir := resolveConfigDir(*cfgFlag)
+
+	p12Password, hasEnv := os.LookupEnv("P12_PASSWORD")
+	if !hasEnv {
+		p12Password, err = readSecretLine(stdin, stderr)
+		if err != nil {
+			return err
+		}
+	}
+
+	envStore := jobs.NewEnvStore(cfg.ExtraPath, cfg.ExtraEnv)
+	runner := &simulator.OSCommandRunner{EnvProvider: envStore.Snapshot}
+	audit := security.NewAuditLogger(cfg.StateDir)
+	mgr := newSigningManagerFn(configDir, cfg.StateDir, runner, audit)
+
+	if err := mgr.ImportCert(context.Background(), resolvedP12, p12Password, resolvedProfile); err != nil {
+		return err
+	}
+
+	fmt.Fprintf(stdout, "Imported certificate %s into build keychain %s\n", resolvedP12, signing.BuildKeychainPath(cfg.StateDir))
+	if resolvedProfile != "" {
+		fmt.Fprintf(stdout, "Installed provisioning profile %s\n", resolvedProfile)
+	}
+	return nil
+}
+
+func loadDaemonConfigForSigning(cfgPath string) (config.DaemonConfig, error) {
+	if strings.TrimSpace(cfgPath) != "" {
+		return config.LoadDaemonConfig(cfgPath)
+	}
+	cfg, err := config.LoadDaemonConfig("")
+	if err == nil {
+		return cfg, nil
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return config.DefaultDaemonConfig(), nil
+	}
+	return config.DaemonConfig{}, err
+}
+
+func resolveConfigDir(cfgPath string) string {
+	trimmed := strings.TrimSpace(cfgPath)
+	if trimmed == "" {
+		if defPath, err := config.DefaultDaemonConfigPath(); err == nil && strings.TrimSpace(defPath) != "" {
+			return filepath.Dir(defPath)
+		}
+		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			return filepath.Join(home, ".config", "mac-agent")
+		}
+		return "."
+	}
+	if abs, err := resolveAbsCLIPath(trimmed); err == nil && abs != "" {
+		return filepath.Dir(abs)
+	}
+	return filepath.Dir(expandUserHome(trimmed))
+}
+
+func resolveResponsibleBinary() string {
+	if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+		if resolved, evalErr := filepath.EvalSymlinks(exe); evalErr == nil && strings.TrimSpace(resolved) != "" {
+			return resolved
+		}
+		return exe
+	}
+	return "~/.local/bin/mac-agentd"
+}
+
+func readSecretLine(stdin io.Reader, stderr io.Writer) (string, error) {
+	if stderr != nil {
+		fmt.Fprint(stderr, "Enter .p12 password: ")
+	}
+	if f, ok := stdin.(*os.File); ok {
+		if info, err := f.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 && runtime.GOOS != "windows" {
+			sttyOff := exec.Command("stty", "-echo")
+			sttyOff.Stdin = f
+			_ = sttyOff.Run()
+			defer func() {
+				sttyOn := exec.Command("stty", "echo")
+				sttyOn.Stdin = f
+				_ = sttyOn.Run()
+				if stderr != nil {
+					fmt.Fprintln(stderr)
+				}
+			}()
+		}
+	}
+	reader := bufio.NewReader(stdin)
+	line, err := reader.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("read .p12 password: %w", err)
+	}
+	if errors.Is(err, io.EOF) && len(line) == 0 {
+		return "", errors.New("p12 password is required (set P12_PASSWORD or provide via stdin)")
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+func lookupBinaryInEnvStore(envStore *jobs.EnvStore) func(string) string {
+	return func(name string) string {
+		if name == "" || strings.ContainsAny(name, `/\`) {
+			return ""
+		}
+		var env []string
+		if envStore != nil {
+			env = envStore.Snapshot()
+		}
+		var pathVal, pathExtVal string
+		for _, entry := range env {
+			k, v, ok := strings.Cut(entry, "=")
+			if !ok {
+				continue
+			}
+			if runtime.GOOS == "windows" {
+				if strings.EqualFold(k, "PATH") {
+					pathVal = v
+				} else if strings.EqualFold(k, "PATHEXT") {
+					pathExtVal = v
+				}
+			} else if k == "PATH" {
+				pathVal = v
+			}
+		}
+		if pathVal == "" {
+			p, err := exec.LookPath(name)
+			if err != nil {
+				return ""
+			}
+			return p
+		}
+		if runtime.GOOS == "windows" {
+			exts := []string{""}
+			if !strings.Contains(name, ".") {
+				if pathExtVal == "" {
+					pathExtVal = ".COM;.EXE;.BAT;.CMD"
+				}
+				for _, ext := range strings.Split(pathExtVal, ";") {
+					ext = strings.TrimSpace(ext)
+					if ext != "" {
+						exts = append(exts, ext)
+					}
+				}
+			}
+			for _, dir := range filepath.SplitList(pathVal) {
+				dir = strings.TrimSpace(dir)
+				if dir == "" {
+					continue
+				}
+				for _, ext := range exts {
+					cand := filepath.Join(dir, name+ext)
+					if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+						return cand
+					}
+				}
+			}
+			return ""
+		}
+		for _, dir := range filepath.SplitList(pathVal) {
+			dir = strings.TrimSpace(dir)
+			if dir == "" {
+				continue
+			}
+			cand := filepath.Join(dir, name)
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+				return cand
+			}
+		}
+		return ""
+	}
 }
 
 func getJSONWithBearer(cli *http.Client, url, token string, dst any) error {

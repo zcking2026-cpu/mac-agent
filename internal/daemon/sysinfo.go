@@ -12,11 +12,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mac-agent/mac-agent/internal/jobs"
 	"github.com/mac-agent/mac-agent/internal/protocol"
 )
 
 // Version identifies the mac-agentd build version reported by /v1/health and /v1/info.
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 const probeTimeout = 3 * time.Second
 
@@ -33,6 +34,7 @@ type HostSysInfoProvider struct {
 	workspaceRoot   string
 	keepAwakeActive bool
 	env             []string
+	EnvStore        *jobs.EnvStore
 	probe           probeRunner
 }
 
@@ -55,12 +57,29 @@ func NewHostSysInfoProvider(version, workspaceRoot string, keepAwakeActive bool,
 	}
 }
 
+// NewHostSysInfoProviderWithEnvStore constructs a SysInfoProvider reading PATH dynamically from envStore.
+func NewHostSysInfoProviderWithEnvStore(version, workspaceRoot string, keepAwakeActive bool, envStore *jobs.EnvStore) *HostSysInfoProvider {
+	p := NewHostSysInfoProvider(version, workspaceRoot, keepAwakeActive, nil)
+	p.EnvStore = envStore
+	return p
+}
+
+func (p *HostSysInfoProvider) currentEnv() []string {
+	if p.EnvStore != nil {
+		if snap := p.EnvStore.Snapshot(); len(snap) > 0 {
+			return snap
+		}
+	}
+	return p.env
+}
+
 // Collect probes host metadata gracefully, reporting missing tools as empty strings.
 func (p *HostSysInfoProvider) Collect(ctx context.Context) protocol.HostInfoResponse {
 	probe := p.probe
 	if probe == nil {
 		probe = runProbeCommand
 	}
+	env := p.currentEnv()
 	hostname, _ := os.Hostname()
 	diskFree, _ := DiskFreeBytes(p.workspaceRoot)
 	version := p.version
@@ -75,8 +94,8 @@ func (p *HostSysInfoProvider) Collect(ctx context.Context) protocol.HostInfoResp
 		Hostname:      hostname,
 		WorkspaceRoot: p.workspaceRoot,
 		DiskFreeBytes: diskFree,
-		Toolchains:    probeToolchainsWithRunner(ctx, p.env, probe),
-		Sleep:         probeSleepStatusWithRunner(ctx, p.keepAwakeActive, p.env, probe),
+		Toolchains:    probeToolchainsWithRunner(ctx, env, probe),
+		Sleep:         probeSleepStatusWithRunner(ctx, p.keepAwakeActive, env, probe),
 		ActiveJobs:    []protocol.JobInfo{},
 	}
 }
@@ -231,12 +250,37 @@ func resolveExecutableInEnv(name string, env []string) (string, error) {
 	if strings.ContainsAny(name, `/\`) {
 		return name, nil
 	}
-	if runtime.GOOS == "windows" {
-		return exec.LookPath(name)
-	}
 	pathVal := envValue(env, "PATH")
 	if pathVal == "" {
 		return exec.LookPath(name)
+	}
+	if runtime.GOOS == "windows" {
+		exts := []string{""}
+		if !strings.Contains(name, ".") {
+			pathExtVal := envValue(env, "PATHEXT")
+			if pathExtVal == "" {
+				pathExtVal = ".COM;.EXE;.BAT;.CMD"
+			}
+			for _, ext := range strings.Split(pathExtVal, ";") {
+				ext = strings.TrimSpace(ext)
+				if ext != "" {
+					exts = append(exts, ext)
+				}
+			}
+		}
+		for _, dir := range filepath.SplitList(pathVal) {
+			dir = strings.TrimSpace(dir)
+			if dir == "" {
+				continue
+			}
+			for _, ext := range exts {
+				cand := filepath.Join(dir, name+ext)
+				if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+					return cand, nil
+				}
+			}
+		}
+		return "", exec.ErrNotFound
 	}
 	for _, dir := range filepath.SplitList(pathVal) {
 		if dir == "" {
@@ -255,9 +299,13 @@ func resolveExecutableInEnv(name string, env []string) (string, error) {
 }
 
 func envValue(env []string, key string) string {
+	caseInsensitive := runtime.GOOS == "windows"
 	for _, entry := range env {
 		k, v, ok := strings.Cut(entry, "=")
-		if ok && k == key {
+		if !ok {
+			continue
+		}
+		if k == key || (caseInsensitive && strings.EqualFold(k, key)) {
 			return v
 		}
 	}

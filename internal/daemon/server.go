@@ -27,9 +27,10 @@ type server struct {
 	locks  *jobs.LockManager
 	sim    simulator.SimulatorDriver
 	sys    SysInfoProvider
+	v2     V2Deps
 }
 
-// NewServer constructs the authenticated HTTP API handler for mac-agentd.
+// NewServer constructs the V1-compatible authenticated HTTP API handler for mac-agentd.
 func NewServer(
 	cfg config.DaemonConfig,
 	store *syncer.Store,
@@ -38,8 +39,28 @@ func NewServer(
 	sim simulator.SimulatorDriver,
 	sys SysInfoProvider,
 ) http.Handler {
+	return NewServerWithDeps(cfg, store, jobMgr, locks, sim, sys, V2Deps{})
+}
+
+// NewServerWithDeps constructs the authenticated HTTP API handler with optional V2 subsystems.
+func NewServerWithDeps(
+	cfg config.DaemonConfig,
+	store *syncer.Store,
+	jobMgr *jobs.Manager,
+	locks *jobs.LockManager,
+	sim simulator.SimulatorDriver,
+	sys SysInfoProvider,
+	v2 V2Deps,
+) http.Handler {
 	if sys == nil {
-		sys = NewHostSysInfoProvider(Version, cfg.WorkspaceRoot, false, nil)
+		if v2.EnvStore != nil {
+			sys = NewHostSysInfoProviderWithEnvStore(Version, cfg.WorkspaceRoot, false, v2.EnvStore)
+		} else {
+			sys = NewHostSysInfoProvider(Version, cfg.WorkspaceRoot, false, nil)
+		}
+	}
+	if jobMgr != nil {
+		jobMgr.SetBlockSudo(cfg.IsSudoBlocked())
 	}
 	s := &server{
 		cfg:    cfg,
@@ -48,6 +69,7 @@ func NewServer(
 		locks:  locks,
 		sim:    sim,
 		sys:    sys,
+		v2:     v2,
 	}
 
 	mux := http.NewServeMux()
@@ -73,11 +95,7 @@ func NewServer(
 	mux.HandleFunc("GET /v1/simulators/{udid}/screenshot", s.handleSimScreenshot)
 	mux.HandleFunc("GET /v1/simulators/{udid}/logs", s.handleSimLogs)
 
-	// Reserved Phase 2 prefixes: return 501 across both exact and subtree paths.
-	mux.HandleFunc("/v1/devices", handlePhase2NotImplemented)
-	mux.HandleFunc("/v1/devices/", handlePhase2NotImplemented)
-	mux.HandleFunc("/v1/signing", handlePhase2NotImplemented)
-	mux.HandleFunc("/v1/signing/", handlePhase2NotImplemented)
+	s.registerV2Routes(mux)
 
 	return security.BearerAuthMiddleware(cfg.Token, mux)
 }
@@ -210,6 +228,10 @@ func (s *server) handleStartJob(w http.ResponseWriter, r *http.Request) {
 
 	info, err := s.jobMgr.Start(r.Context(), req)
 	if err != nil {
+		if errors.Is(err, jobs.ErrSudoBlocked) {
+			writeAPIError(w, http.StatusForbidden, "sudo_blocked", err.Error(), nil)
+			return
+		}
 		if writeWorkspaceBusyIfLocked(w, err) {
 			return
 		}
@@ -347,18 +369,9 @@ func (s *server) handleSimInstall(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error(), nil)
 		return
 	}
-	wsDir, err := resolveWorkspaceDir(s.cfg.WorkspaceRoot, req.WorkspaceID)
-	if err != nil {
-		writeAPIError(w, http.StatusBadRequest, "invalid_workspace_id", err.Error(), nil)
-		return
-	}
-	resolvedAppPath, err := security.ResolveContainedPath(wsDir, req.AppPath)
-	if err != nil {
-		writeAPIError(w, http.StatusBadRequest, "invalid_app_path", err.Error(), nil)
-		return
-	}
-	if resolvedAppPath == wsDir {
-		writeAPIError(w, http.StatusBadRequest, "invalid_app_path", "app_path must refer to an application bundle inside the workspace", nil)
+	resolvedAppPath, herr := resolveContainedWorkspacePath(s.cfg.WorkspaceRoot, req.WorkspaceID, req.AppPath, "invalid_app_path", "app_path")
+	if herr != nil {
+		writeAPIError(w, herr.status, herr.code, herr.message, nil)
 		return
 	}
 
@@ -434,12 +447,7 @@ func (s *server) handleSimScreenshot(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "simulator_error", err.Error(), nil)
 		return
 	}
-	w.Header().Set("Content-Type", "image/png")
-	w.Header().Set("Content-Length", strconv.Itoa(len(pngData)))
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(pngData)
-	}
+	writePNGResponse(w, r, pngData)
 }
 
 func (s *server) handleSimLogs(w http.ResponseWriter, r *http.Request) {
@@ -622,6 +630,7 @@ func classifyJobStartError(err error) int {
 		"invalid subdir",
 		"is not a directory",
 		"subdir ",
+		"cwd ",
 	}
 	for _, tok := range badTokens {
 		if strings.Contains(msg, tok) {

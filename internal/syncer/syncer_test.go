@@ -7,10 +7,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -686,4 +688,202 @@ func TestPlanRejectsInvalidWorkspaceIDAndManifestTraversal(t *testing.T) {
 	}); err == nil {
 		t.Fatalf("expected error for traversal path in manifest")
 	}
+}
+
+func createSymlinkOrSkip(t *testing.T, target, linkPath string) {
+	t.Helper()
+	if err := os.Symlink(target, linkPath); err != nil {
+		if runtime.GOOS == "windows" && (errors.Is(err, os.ErrPermission) || strings.Contains(strings.ToLower(err.Error()), "privilege")) {
+			t.Skipf("skipping internal symlink subtest on Windows without symlink privilege: %v", err)
+		}
+		t.Fatalf("os.Symlink(%q, %q): %v", target, linkPath, err)
+	}
+}
+
+func TestRejectsWriteAndDeleteThroughInternalSymlink(t *testing.T) {
+	t.Run("write_through_internal_dir_symlink", func(t *testing.T) {
+		winRoot := t.TempDir()
+		macWorkspaceRoot := t.TempDir()
+		stateDir := t.TempDir()
+		wsID := "int-sym-write-1111"
+		macWS := filepath.Join(macWorkspaceRoot, wsID)
+
+		writeWorkspaceFile(t, macWS, "other_dir/keep.txt", []byte("safe"))
+		createSymlinkOrSkip(t, filepath.Join(macWS, "other_dir"), filepath.Join(macWS, "sub"))
+
+		store := NewStore(macWorkspaceRoot, stateDir)
+		writeWorkspaceFile(t, winRoot, "sub/injected.txt", []byte("pwned"))
+		entries, err := ScanWorkspace(winRoot, nil, nil)
+		if err != nil {
+			t.Fatalf("ScanWorkspace: %v", err)
+		}
+
+		if _, err := store.Plan(wsID, protocol.SyncPlanRequest{Files: entries}); err == nil {
+			t.Fatalf("expected Plan to reject write through internal directory symlink")
+		}
+
+		// Also verify TOCTOU: symlink appears after Plan but before Apply.
+		wsID2 := "int-sym-write-toctou-2222"
+		macWS2 := filepath.Join(macWorkspaceRoot, wsID2)
+		plan2, err := store.Plan(wsID2, protocol.SyncPlanRequest{Files: entries})
+		if err != nil {
+			t.Fatalf("Plan2: %v", err)
+		}
+		entryMap := map[string]protocol.FileEntry{}
+		for _, e := range entries {
+			entryMap[e.Path] = e
+		}
+		var tarBuf bytes.Buffer
+		if err := BuildTarGzip(winRoot, plan2.Upload, entryMap, &tarBuf); err != nil {
+			t.Fatalf("BuildTarGzip: %v", err)
+		}
+
+		writeWorkspaceFile(t, macWS2, "other_dir/keep.txt", []byte("safe"))
+		createSymlinkOrSkip(t, filepath.Join(macWS2, "other_dir"), filepath.Join(macWS2, "sub"))
+
+		if _, err := store.Apply(wsID2, plan2.PlanID, &tarBuf); err == nil {
+			t.Fatalf("expected Apply to reject write through internal directory symlink")
+		}
+		assertNotExists(t, filepath.Join(macWS2, "other_dir", "injected.txt"))
+		assertNotExists(t, filepath.Join(stateDir, "workspaces", wsID2+".json"))
+	})
+
+	t.Run("write_through_internal_leaf_symlink", func(t *testing.T) {
+		winRoot := t.TempDir()
+		macWorkspaceRoot := t.TempDir()
+		stateDir := t.TempDir()
+		wsID := "int-sym-leaf-3333"
+		macWS := filepath.Join(macWorkspaceRoot, wsID)
+
+		writeWorkspaceFile(t, macWS, "other_dir/target.txt", []byte("original"))
+		createSymlinkOrSkip(t, filepath.Join(macWS, "other_dir", "target.txt"), filepath.Join(macWS, "link.txt"))
+
+		store := NewStore(macWorkspaceRoot, stateDir)
+		writeWorkspaceFile(t, winRoot, "link.txt", []byte("overwritten"))
+		entries, err := ScanWorkspace(winRoot, nil, nil)
+		if err != nil {
+			t.Fatalf("ScanWorkspace: %v", err)
+		}
+
+		if _, err := store.Plan(wsID, protocol.SyncPlanRequest{Files: entries}); err == nil {
+			t.Fatalf("expected Plan to reject write through internal leaf symlink")
+		}
+
+		// Also verify TOCTOU: leaf symlink created between Plan and Apply.
+		wsID2 := "int-sym-leaf-toctou-4444"
+		macWS2 := filepath.Join(macWorkspaceRoot, wsID2)
+		plan2, err := store.Plan(wsID2, protocol.SyncPlanRequest{Files: entries})
+		if err != nil {
+			t.Fatalf("Plan2: %v", err)
+		}
+		entryMap := map[string]protocol.FileEntry{}
+		for _, e := range entries {
+			entryMap[e.Path] = e
+		}
+		var tarBuf bytes.Buffer
+		if err := BuildTarGzip(winRoot, plan2.Upload, entryMap, &tarBuf); err != nil {
+			t.Fatalf("BuildTarGzip: %v", err)
+		}
+
+		writeWorkspaceFile(t, macWS2, "other_dir/target.txt", []byte("original"))
+		createSymlinkOrSkip(t, filepath.Join(macWS2, "other_dir", "target.txt"), filepath.Join(macWS2, "link.txt"))
+
+		if _, err := store.Apply(wsID2, plan2.PlanID, &tarBuf); err == nil {
+			t.Fatalf("expected Apply to reject write through internal leaf symlink")
+		}
+		if got := readWorkspaceFile(t, macWS2, "other_dir/target.txt"); got != "original" {
+			t.Fatalf("target.txt mutated through internal symlink: got %q, want %q", got, "original")
+		}
+		assertNotExists(t, filepath.Join(stateDir, "workspaces", wsID2+".json"))
+	})
+
+	t.Run("delete_through_internal_dir_and_leaf_symlink", func(t *testing.T) {
+		winRoot := t.TempDir()
+		macWorkspaceRoot := t.TempDir()
+		stateDir := t.TempDir()
+		wsID := "int-sym-del-5555"
+		macWS := filepath.Join(macWorkspaceRoot, wsID)
+
+		writeWorkspaceFile(t, winRoot, "keep.txt", []byte("keep"))
+		writeWorkspaceFile(t, winRoot, "sub/victim.txt", []byte("v1"))
+		writeWorkspaceFile(t, winRoot, "leaf.txt", []byte("v2"))
+
+		store := NewStore(macWorkspaceRoot, stateDir)
+		syncFromWin := func() protocol.SyncPlanResponse {
+			t.Helper()
+			entries, err := ScanWorkspace(winRoot, nil, nil)
+			if err != nil {
+				t.Fatalf("ScanWorkspace: %v", err)
+			}
+			entryMap := map[string]protocol.FileEntry{}
+			for _, e := range entries {
+				entryMap[e.Path] = e
+			}
+			plan, err := store.Plan(wsID, protocol.SyncPlanRequest{Files: entries})
+			if err != nil {
+				t.Fatalf("Plan: %v", err)
+			}
+			var buf bytes.Buffer
+			if err := BuildTarGzip(winRoot, plan.Upload, entryMap, &buf); err != nil {
+				t.Fatalf("BuildTarGzip: %v", err)
+			}
+			if _, err := store.Apply(wsID, plan.PlanID, &buf); err != nil {
+				t.Fatalf("Apply: %v", err)
+			}
+			return plan
+		}
+
+		// Initial sync tracks keep.txt, sub/victim.txt, and leaf.txt.
+		syncFromWin()
+
+		// Simulate Windows deleting sub/victim.txt and leaf.txt, then running Plan BEFORE symlink swap (TOCTOU).
+		if err := os.Remove(filepath.Join(winRoot, "sub", "victim.txt")); err != nil {
+			t.Fatalf("remove win victim.txt: %v", err)
+		}
+		if err := os.Remove(filepath.Join(winRoot, "leaf.txt")); err != nil {
+			t.Fatalf("remove win leaf.txt: %v", err)
+		}
+
+		entries2, err := ScanWorkspace(winRoot, nil, nil)
+		if err != nil {
+			t.Fatalf("ScanWorkspace2: %v", err)
+		}
+		planDel, err := store.Plan(wsID, protocol.SyncPlanRequest{Files: entries2})
+		if err != nil {
+			t.Fatalf("Plan2: %v", err)
+		}
+
+		// Replace sub with internal symlink -> other_dir and leaf.txt with internal symlink -> other_dir/leaf_target.txt.
+		if err := os.RemoveAll(filepath.Join(macWS, "sub")); err != nil {
+			t.Fatalf("remove mac sub: %v", err)
+		}
+		if err := os.Remove(filepath.Join(macWS, "leaf.txt")); err != nil {
+			t.Fatalf("remove mac leaf.txt: %v", err)
+		}
+		writeWorkspaceFile(t, macWS, "other_dir/victim.txt", []byte("do-not-delete"))
+		writeWorkspaceFile(t, macWS, "other_dir/leaf_target.txt", []byte("do-not-delete-leaf"))
+		createSymlinkOrSkip(t, filepath.Join(macWS, "other_dir"), filepath.Join(macWS, "sub"))
+		createSymlinkOrSkip(t, filepath.Join(macWS, "other_dir", "leaf_target.txt"), filepath.Join(macWS, "leaf.txt"))
+
+		if _, err := store.Apply(wsID, planDel.PlanID, buildRawTarGzip(t, nil)); err == nil {
+			t.Fatalf("expected Apply to reject deletion through internal symlinks")
+		}
+		if got := readWorkspaceFile(t, macWS, "other_dir/victim.txt"); got != "do-not-delete" {
+			t.Fatalf("other_dir/victim.txt modified/deleted: %q", got)
+		}
+		if got := readWorkspaceFile(t, macWS, "other_dir/leaf_target.txt"); got != "do-not-delete-leaf" {
+			t.Fatalf("other_dir/leaf_target.txt modified/deleted: %q", got)
+		}
+		if tr := readTrackedFileKeys(t, stateDir, wsID); len(tr) != 3 {
+			t.Fatalf("tracked_files mutated on failed delete Apply: %+v", tr)
+		}
+
+		// Also verify Plan itself rejects stale deletion when internal symlink already exists.
+		if _, err := store.Plan(wsID, protocol.SyncPlanRequest{Files: entries2}); err == nil {
+			t.Fatalf("expected Plan to reject stale deletion through existing internal symlink")
+		}
+		if got := readWorkspaceFile(t, macWS, "other_dir/victim.txt"); got != "do-not-delete" {
+			t.Fatalf("other_dir/victim.txt deleted during Plan: %q", got)
+		}
+	})
 }

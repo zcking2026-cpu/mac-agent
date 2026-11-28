@@ -104,7 +104,7 @@ func (s *Store) Plan(workspaceID string, req protocol.SyncPlanRequest) (protocol
 	wsMu.Lock()
 	defer wsMu.Unlock()
 
-	wsDir, err := security.ResolveContainedPath(s.workspaceRoot, workspaceID)
+	wsDir, err := resolveWorkspaceRootDir(s.workspaceRoot, workspaceID)
 	if err != nil {
 		return protocol.SyncPlanResponse{}, fmt.Errorf("resolve workspace dir: %w", err)
 	}
@@ -172,9 +172,9 @@ func (s *Store) Plan(workspaceID string, req protocol.SyncPlanRequest) (protocol
 			if matcher.ShouldIgnore(relPath, false) {
 				continue
 			}
-			targetPath, err := security.ResolveContainedPath(wsDir, relPath)
+			targetPath, err := resolveWorkspaceTarget(wsDir, relPath, false, nil)
 			if err != nil {
-				continue
+				return protocol.SyncPlanResponse{}, err
 			}
 			info, err := os.Lstat(targetPath)
 			if err == nil && !info.IsDir() && info.Mode()&fs.ModeSymlink == 0 {
@@ -249,7 +249,7 @@ func (s *Store) Apply(workspaceID, planID string, tarGzReader io.Reader) (protoc
 		return protocol.SyncApplyResult{}, err
 	}
 
-	wsDir, err := security.ResolveContainedPath(s.workspaceRoot, workspaceID)
+	wsDir, err := resolveWorkspaceRootDir(s.workspaceRoot, workspaceID)
 	if err != nil {
 		return protocol.SyncApplyResult{}, fmt.Errorf("resolve workspace dir: %w", err)
 	}
@@ -521,7 +521,7 @@ func writeStagedEntry(stageDir string, r io.Reader, expectedSize int64, relName 
 }
 
 func commitStagedFile(wsDir string, sf stagedFile) error {
-	targetPath, err := security.ResolveContainedPath(wsDir, sf.relPath)
+	targetPath, err := resolveWorkspaceTarget(wsDir, sf.relPath, false, nil)
 	if err != nil {
 		return fmt.Errorf("re-verify target %q: %w", sf.relPath, err)
 	}
@@ -613,7 +613,7 @@ func deleteApprovedFile(wsDir, canonWsDir, delRel string, matcher *ignore.Matche
 	if matcher.ShouldIgnore(delRel, false) {
 		return false, nil
 	}
-	targetPath, err := security.ResolveContainedPath(wsDir, delRel)
+	targetPath, err := resolveWorkspaceTarget(wsDir, delRel, false, nil)
 	if err != nil {
 		return false, fmt.Errorf("delete path %q failed containment: %w", delRel, err)
 	}
@@ -675,7 +675,7 @@ func (s *Store) updateStateAfterApply(workspaceID, wsDir string, plan *syncPlan,
 			if _, inManifest := plan.incomingEntries[relPath]; inManifest {
 				continue
 			}
-			targetPath, err := security.ResolveContainedPath(wsDir, relPath)
+			targetPath, err := resolveWorkspaceTarget(wsDir, relPath, false, nil)
 			if err != nil {
 				continue
 			}
@@ -807,48 +807,71 @@ func isNotDirErr(err error) bool {
 	return errors.Is(err, syscall.ENOTDIR)
 }
 
-// resolveWorkspaceTarget delegates to security.ResolveContainedPath and guards
-// ancestor path components across both Windows and POSIX (where lstat returns ENOTDIR
-// when an ancestor component is a regular file). If requireDeleteForFileAncestor is true,
-// any existing non-directory ancestor must be listed in deletePaths so file->dir transitions
-// are validated atomically before Stage 2 writes begin.
+func resolveWorkspaceRootDir(workspaceRoot, workspaceID string) (string, error) {
+	canonRoot, err := security.ResolveContainedPath(workspaceRoot, ".")
+	if err != nil {
+		return "", err
+	}
+	lexicalWS := filepath.Join(canonRoot, workspaceID)
+	if linfo, lerr := os.Lstat(lexicalWS); lerr == nil && linfo.Mode()&fs.ModeSymlink != 0 {
+		return "", fmt.Errorf("workspace dir %q cannot be a symlink", workspaceID)
+	} else if lerr != nil && !errors.Is(lerr, fs.ErrNotExist) {
+		return "", lerr
+	}
+	return security.ResolveContainedPath(workspaceRoot, workspaceID)
+}
+
+// resolveWorkspaceTarget delegates to security.ResolveContainedPath (to reject any
+// root-escaping symlinks) and additionally inspects every un-dereferenced path component
+// from wsDir down to the leaf so internal workspace symlinks cannot be read, written,
+// or deleted through. On POSIX where lstat returns ENOTDIR for an existing regular-file
+// ancestor, it also enforces file->dir replacement rules atomically.
 func resolveWorkspaceTarget(wsDir, relPOSIX string, requireDeleteForFileAncestor bool, deletePaths []string) (string, error) {
+	if linfo, lerr := os.Lstat(wsDir); lerr == nil && linfo.Mode()&fs.ModeSymlink != 0 {
+		return "", fmt.Errorf("workspace dir cannot be a symlink")
+	} else if lerr != nil && !errors.Is(lerr, fs.ErrNotExist) {
+		return "", lerr
+	}
+
 	resolved, resolvedErr := security.ResolveContainedPath(wsDir, relPOSIX)
 	if resolvedErr != nil && !isNotDirErr(resolvedErr) {
 		return "", resolvedErr
 	}
 
 	segs := strings.Split(relPOSIX, "/")
-	for i := 1; i < len(segs); i++ {
+	for i := 1; i <= len(segs); i++ {
 		prefix := strings.Join(segs[:i], "/")
-		prefixTarget, perr := security.ResolveContainedPath(wsDir, prefix)
-		if perr != nil {
-			return "", perr
-		}
-		info, lerr := os.Lstat(prefixTarget)
+		lexicalPrefix := filepath.Join(wsDir, filepath.FromSlash(prefix))
+		info, lerr := os.Lstat(lexicalPrefix)
 		if lerr != nil {
-			if errors.Is(lerr, fs.ErrNotExist) {
+			if errors.Is(lerr, fs.ErrNotExist) || isNotDirErr(lerr) {
 				break
 			}
 			return "", lerr
 		}
 		if info.Mode()&fs.ModeSymlink != 0 {
-			return "", fmt.Errorf("symlink ancestor %q not allowed", prefix)
+			if i < len(segs) {
+				return "", fmt.Errorf("symlink ancestor %q not allowed", prefix)
+			}
+			return "", fmt.Errorf("symlink target %q not allowed", prefix)
 		}
-		if info.IsDir() {
-			continue
-		}
-		if !info.Mode().IsRegular() {
-			return "", fmt.Errorf("non-regular ancestor %q blocks %q", prefix, relPOSIX)
-		}
-		if requireDeleteForFileAncestor && !containsString(deletePaths, prefix) {
-			return "", fmt.Errorf("existing file %q blocks directory path %q", prefix, relPOSIX)
-		}
-		if resolvedErr != nil {
+		if i < len(segs) {
+			if info.IsDir() {
+				continue
+			}
+			if !info.Mode().IsRegular() {
+				return "", fmt.Errorf("non-regular ancestor %q blocks %q", prefix, relPOSIX)
+			}
+			if requireDeleteForFileAncestor && !containsString(deletePaths, prefix) {
+				return "", fmt.Errorf("existing file %q blocks directory path %q", prefix, relPOSIX)
+			}
+			prefixTarget, perr := security.ResolveContainedPath(wsDir, prefix)
+			if perr != nil {
+				return "", perr
+			}
 			rest := filepath.FromSlash(strings.Join(segs[i:], "/"))
 			return filepath.Join(prefixTarget, rest), nil
 		}
-		return resolved, nil
 	}
 
 	if resolvedErr != nil {

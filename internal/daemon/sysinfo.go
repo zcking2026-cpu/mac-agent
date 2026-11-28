@@ -17,7 +17,7 @@ import (
 )
 
 // Version identifies the mac-agentd build version reported by /v1/health and /v1/info.
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 const probeTimeout = 3 * time.Second
 

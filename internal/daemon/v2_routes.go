@@ -18,6 +18,7 @@ import (
 	"github.com/mac-agent/mac-agent/internal/device"
 	"github.com/mac-agent/mac-agent/internal/envmgr"
 	"github.com/mac-agent/mac-agent/internal/jobs"
+	"github.com/mac-agent/mac-agent/internal/lease"
 	"github.com/mac-agent/mac-agent/internal/protocol"
 	"github.com/mac-agent/mac-agent/internal/recording"
 	"github.com/mac-agent/mac-agent/internal/security"
@@ -30,7 +31,7 @@ const (
 	defaultDesktopResponsibleBinary = "~/.local/bin/mac-agentd"
 )
 
-// V2Deps holds optional V2 subsystem drivers wired into NewServerWithDeps.
+// V2Deps holds optional V2 and V3 subsystem drivers wired into NewServerWithDeps.
 type V2Deps struct {
 	EnvStore   *jobs.EnvStore
 	Audit      *security.AuditLogger
@@ -42,6 +43,9 @@ type V2Deps struct {
 	Devices    device.Driver
 	Signing    signing.Manager
 	Desktop    desktop.Driver
+	Leases     *lease.Manager
+	Upgrader   *Upgrader
+	InstanceID string
 }
 
 func (s *server) registerV2Routes(mux *http.ServeMux) {
@@ -129,6 +133,7 @@ func (s *server) handleEnvInstall(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusForbidden, "sudo_blocked", err.Error(), nil)
 		case errors.Is(err, envmgr.ErrInvalidInstallRequest):
 			writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error(), nil)
+		case writeQueueErrorIfAny(w, err):
 		case writeWorkspaceBusyIfLocked(w, err):
 		default:
 			writeAPIError(w, http.StatusInternalServerError, "env_install_failed", err.Error(), nil)
@@ -261,6 +266,10 @@ func (s *server) handleSimUI(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error(), nil)
 		return
 	}
+	udid, ok = s.resolveAndCheckSimLease(w, r, udid, true)
+	if !ok {
+		return
+	}
 
 	resp, err := s.v2.SimUI.Execute(r.Context(), udid, req)
 	if err != nil {
@@ -282,6 +291,10 @@ func (s *server) handleSimDebug(w http.ResponseWriter, r *http.Request) {
 	var req protocol.SimDebugRequest
 	if err := decodeJSONBody(w, r, maxJSONRequestBytes, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error(), nil)
+		return
+	}
+	udid, ok = s.resolveAndCheckSimLease(w, r, udid, true)
+	if !ok {
 		return
 	}
 
@@ -307,8 +320,12 @@ func (s *server) handleSimRecordStart(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error(), nil)
 		return
 	}
+	udid, ok = s.resolveAndCheckSimLease(w, r, udid, true)
+	if !ok {
+		return
+	}
 
-	info, err := s.v2.Recordings.StartSimulatorRecording(r.Context(), udid, req.MaxDurationSec)
+	info, err := s.v2.Recordings.StartSimulatorRecordingWithLease(r.Context(), udid, req.MaxDurationSec, "simulator:"+udid)
 	if err != nil {
 		writeRecordingStartError(w, err)
 		return
@@ -340,6 +357,15 @@ func (s *server) handleRecordingStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	recID := r.PathValue("id")
+	if s.leases != nil {
+		if leaseKey, hasKey := s.v2.Recordings.LeaseKey(recID); hasKey {
+			providedLease := strings.TrimSpace(r.Header.Get(lease.HeaderName))
+			if err := s.leases.CheckAndTouchKey(leaseKey, providedLease); err != nil {
+				writeLeaseError(w, err)
+				return
+			}
+		}
+	}
 	info, err := s.v2.Recordings.Stop(r.Context(), recID)
 	if err != nil {
 		if errors.Is(err, recording.ErrRecordingNotFound) {
@@ -474,6 +500,9 @@ func (s *server) handleDeviceInstall(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error(), nil)
 		return
 	}
+	if !s.checkResourceLease(w, r, "device", deviceID, true) {
+		return
+	}
 	if _, herr := resolveContainedWorkspacePath(s.cfg.WorkspaceRoot, req.WorkspaceID, req.AppPath, "invalid_app_path", "app_path"); herr != nil {
 		writeAPIError(w, herr.status, herr.code, herr.message, nil)
 		return
@@ -505,6 +534,9 @@ func (s *server) handleDeviceLaunch(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", "bundle_id is required", nil)
 		return
 	}
+	if !s.checkResourceLease(w, r, "device", deviceID, true) {
+		return
+	}
 
 	resp, err := s.v2.Devices.Launch(r.Context(), deviceID, req)
 	if err != nil {
@@ -526,6 +558,9 @@ func (s *server) handleDeviceTerminate(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.PID <= 0 {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", "pid must be positive", nil)
+		return
+	}
+	if !s.checkResourceLease(w, r, "device", deviceID, true) {
 		return
 	}
 
@@ -558,6 +593,9 @@ func (s *server) handleDeviceCopyFrom(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", "source_path is required", nil)
 		return
 	}
+	if !s.checkResourceLease(w, r, "device", deviceID, true) {
+		return
+	}
 	if _, herr := resolveContainedWorkspacePath(s.cfg.WorkspaceRoot, req.WorkspaceID, req.DestPath, "invalid_dest_path", "dest_path"); herr != nil {
 		writeAPIError(w, herr.status, herr.code, herr.message, nil)
 		return
@@ -574,6 +612,9 @@ func (s *server) handleDeviceCopyFrom(w http.ResponseWriter, r *http.Request) {
 func (s *server) handleDeviceScreenshot(w http.ResponseWriter, r *http.Request) {
 	deviceID, ok := requireDeviceID(w, r)
 	if !ok {
+		return
+	}
+	if !s.checkResourceLease(w, r, "device", deviceID, false) {
 		return
 	}
 	pngData, err := s.v2.Devices.Screenshot(r.Context(), deviceID)
@@ -657,6 +698,9 @@ func (s *server) handleDesktopWindows(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusServiceUnavailable, "desktop_unavailable", "desktop driver is not configured", nil)
 		return
 	}
+	if !s.checkResourceLease(w, r, "desktop", "", false) {
+		return
+	}
 	q := r.URL.Query()
 	wins, err := s.v2.Desktop.Windows(r.Context(), q.Get("app_name"), q.Get("bundle_id"))
 	if err != nil {
@@ -689,6 +733,9 @@ func (s *server) handleDesktopScreenshot(w http.ResponseWriter, r *http.Request)
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", "window_id and display cannot both be specified", nil)
 		return
 	}
+	if !s.checkResourceLease(w, r, "desktop", "", false) {
+		return
+	}
 
 	pngData, err := s.v2.Desktop.Screenshot(r.Context(), windowID, display)
 	if err != nil {
@@ -715,6 +762,9 @@ func (s *server) handleDesktopRecordStart(w http.ResponseWriter, r *http.Request
 	}
 	if req.WindowID < 0 {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", "window_id must not be negative", nil)
+		return
+	}
+	if !s.checkResourceLease(w, r, "desktop", "", true) {
 		return
 	}
 
@@ -744,7 +794,7 @@ func (s *server) handleDesktopRecordStart(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	info, err := s.v2.Recordings.StartDesktopRecording(r.Context(), req.WindowID, req.MaxDurationSec)
+	info, err := s.v2.Recordings.StartDesktopRecordingWithLease(r.Context(), req.WindowID, req.MaxDurationSec, "desktop")
 	if err != nil {
 		writeRecordingStartError(w, err)
 		return
@@ -760,6 +810,9 @@ func (s *server) handleDesktopUITree(w http.ResponseWriter, r *http.Request) {
 	var req protocol.DesktopUITreeRequest
 	if err := decodeJSONBody(w, r, maxJSONRequestBytes, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error(), nil)
+		return
+	}
+	if !s.checkResourceLease(w, r, "desktop", "", false) {
 		return
 	}
 
@@ -779,6 +832,9 @@ func (s *server) handleDesktopControl(w http.ResponseWriter, r *http.Request) {
 	var req protocol.DesktopControlRequest
 	if err := decodeJSONBody(w, r, maxJSONRequestBytes, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error(), nil)
+		return
+	}
+	if !s.checkResourceLease(w, r, "desktop", "", true) {
 		return
 	}
 

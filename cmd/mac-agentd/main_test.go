@@ -341,9 +341,9 @@ func TestCLISigningImportCertWiring(t *testing.T) {
 		t.Fatalf("CLI output leaked stdin password")
 	}
 
-	// 3. Verify daemon.Version is bumped to 0.2.0.
-	if daemon.Version != "0.2.0" {
-		t.Fatalf("daemon.Version = %q, want 0.2.0", daemon.Version)
+	// 3. Verify daemon.Version is bumped to 0.3.0.
+	if daemon.Version != "0.3.0" {
+		t.Fatalf("daemon.Version = %q, want 0.3.0", daemon.Version)
 	}
 }
 

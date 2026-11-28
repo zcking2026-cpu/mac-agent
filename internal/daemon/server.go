@@ -1,8 +1,11 @@
 package daemon
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -12,6 +15,7 @@ import (
 
 	"github.com/mac-agent/mac-agent/internal/config"
 	"github.com/mac-agent/mac-agent/internal/jobs"
+	"github.com/mac-agent/mac-agent/internal/lease"
 	"github.com/mac-agent/mac-agent/internal/protocol"
 	"github.com/mac-agent/mac-agent/internal/security"
 	"github.com/mac-agent/mac-agent/internal/simulator"
@@ -21,13 +25,16 @@ import (
 const maxJSONRequestBytes = 32 << 20
 
 type server struct {
-	cfg    config.DaemonConfig
-	store  *syncer.Store
-	jobMgr *jobs.Manager
-	locks  *jobs.LockManager
-	sim    simulator.SimulatorDriver
-	sys    SysInfoProvider
-	v2     V2Deps
+	cfg        config.DaemonConfig
+	store      *syncer.Store
+	jobMgr     *jobs.Manager
+	locks      *jobs.LockManager
+	sim        simulator.SimulatorDriver
+	sys        SysInfoProvider
+	v2         V2Deps
+	leases     *lease.Manager
+	upgrader   *Upgrader
+	instanceID string
 }
 
 // NewServer constructs the V1-compatible authenticated HTTP API handler for mac-agentd.
@@ -42,7 +49,7 @@ func NewServer(
 	return NewServerWithDeps(cfg, store, jobMgr, locks, sim, sys, V2Deps{})
 }
 
-// NewServerWithDeps constructs the authenticated HTTP API handler with optional V2 subsystems.
+// NewServerWithDeps constructs the authenticated HTTP API handler with optional V2/V3 subsystems.
 func NewServerWithDeps(
 	cfg config.DaemonConfig,
 	store *syncer.Store,
@@ -61,15 +68,32 @@ func NewServerWithDeps(
 	}
 	if jobMgr != nil {
 		jobMgr.SetBlockSudo(cfg.IsSudoBlocked())
+		if cfg.MaxConcurrentJobs > 0 {
+			jobMgr.SetQueueConfig(cfg.MaxConcurrentJobs, cfg.MaxQueuedJobs, cfg.MaxQueueWaitSec)
+		}
 	}
+	if v2.Leases == nil {
+		v2.Leases = lease.NewManager(cfg.DefaultLeaseTTLSec, cfg.MaxLeaseTTLSec)
+	}
+	if v2.Upgrader == nil {
+		v2.Upgrader = NewUpgrader(cfg, nil)
+	}
+	instanceID := strings.TrimSpace(v2.InstanceID)
+	if instanceID == "" {
+		instanceID = generateInstanceID()
+	}
+
 	s := &server{
-		cfg:    cfg,
-		store:  store,
-		jobMgr: jobMgr,
-		locks:  locks,
-		sim:    sim,
-		sys:    sys,
-		v2:     v2,
+		cfg:        cfg,
+		store:      store,
+		jobMgr:     jobMgr,
+		locks:      locks,
+		sim:        sim,
+		sys:        sys,
+		v2:         v2,
+		leases:     v2.Leases,
+		upgrader:   v2.Upgrader,
+		instanceID: instanceID,
 	}
 
 	mux := http.NewServeMux()
@@ -96,17 +120,28 @@ func NewServerWithDeps(
 	mux.HandleFunc("GET /v1/simulators/{udid}/logs", s.handleSimLogs)
 
 	s.registerV2Routes(mux)
+	s.registerV3Routes(mux)
 
+	handler := s.restartGuardMiddleware(mux)
 	if cfg.AllowNoAuth {
-		return mux
+		return handler
 	}
-	return security.BearerAuthMiddleware(cfg.Token, mux)
+	return security.BearerAuthMiddleware(cfg.Token, handler)
+}
+
+func generateInstanceID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("inst_%016x", time.Now().UTC().UnixNano())
+	}
+	return "inst_" + hex.EncodeToString(b[:])
 }
 
 func (s *server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, protocol.HealthResponse{
-		OK:      true,
-		Version: Version,
+		OK:         true,
+		Version:    Version,
+		InstanceID: s.instanceID,
 	})
 }
 
@@ -120,8 +155,14 @@ func (s *server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.jobMgr != nil {
 		info.ActiveJobs = s.jobMgr.ActiveJobs()
+		info.QueuedJobs = s.jobMgr.QueuedJobs()
+		cs := s.jobMgr.ConcurrencyStatus()
+		info.Concurrency = &cs
 	} else if info.ActiveJobs == nil {
 		info.ActiveJobs = []protocol.JobInfo{}
+	}
+	if s.leases != nil {
+		info.ActiveLeases = s.leases.List()
 	}
 	writeJSON(w, http.StatusOK, info)
 }
@@ -235,6 +276,9 @@ func (s *server) handleStartJob(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusForbidden, "sudo_blocked", err.Error(), nil)
 			return
 		}
+		if writeQueueErrorIfAny(w, err) {
+			return
+		}
 		if writeWorkspaceBusyIfLocked(w, err) {
 			return
 		}
@@ -343,6 +387,10 @@ func (s *server) handleSimBoot(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	udid, ok = s.resolveAndCheckSimLease(w, r, udid, true)
+	if !ok {
+		return
+	}
 	if err := s.sim.Boot(r.Context(), udid); err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "simulator_error", err.Error(), nil)
 		return
@@ -352,6 +400,10 @@ func (s *server) handleSimBoot(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handleSimShutdown(w http.ResponseWriter, r *http.Request) {
 	udid, ok := s.requireSimAndUDID(w, r)
+	if !ok {
+		return
+	}
+	udid, ok = s.resolveAndCheckSimLease(w, r, udid, true)
 	if !ok {
 		return
 	}
@@ -370,6 +422,10 @@ func (s *server) handleSimInstall(w http.ResponseWriter, r *http.Request) {
 	var req protocol.SimInstallRequest
 	if err := decodeJSONBody(w, r, maxJSONRequestBytes, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error(), nil)
+		return
+	}
+	udid, ok = s.resolveAndCheckSimLease(w, r, udid, true)
+	if !ok {
 		return
 	}
 	resolvedAppPath, herr := resolveContainedWorkspacePath(s.cfg.WorkspaceRoot, req.WorkspaceID, req.AppPath, "invalid_app_path", "app_path")
@@ -403,6 +459,10 @@ func (s *server) handleSimLaunch(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", "bundle_id is required", nil)
 		return
 	}
+	udid, ok = s.resolveAndCheckSimLease(w, r, udid, true)
+	if !ok {
+		return
+	}
 	resp, err := s.sim.Launch(r.Context(), udid, req)
 	if err != nil {
 		writeAPIError(w, classifySimulatorError(err), "simulator_error", err.Error(), nil)
@@ -429,6 +489,10 @@ func (s *server) handleSimTerminate(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", "bundle_id is required", nil)
 		return
 	}
+	udid, ok = s.resolveAndCheckSimLease(w, r, udid, true)
+	if !ok {
+		return
+	}
 	if err := s.sim.Terminate(r.Context(), udid, req.BundleID); err != nil {
 		writeAPIError(w, classifySimulatorError(err), "simulator_error", err.Error(), nil)
 		return
@@ -445,6 +509,10 @@ func (s *server) handleSimScreenshot(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	udid, ok = s.resolveAndCheckSimLease(w, r, udid, false)
+	if !ok {
+		return
+	}
 	pngData, err := s.sim.Screenshot(r.Context(), udid)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "simulator_error", err.Error(), nil)
@@ -455,6 +523,10 @@ func (s *server) handleSimScreenshot(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handleSimLogs(w http.ResponseWriter, r *http.Request) {
 	udid, ok := s.requireSimAndUDID(w, r)
+	if !ok {
+		return
+	}
+	udid, ok = s.resolveAndCheckSimLease(w, r, udid, false)
 	if !ok {
 		return
 	}

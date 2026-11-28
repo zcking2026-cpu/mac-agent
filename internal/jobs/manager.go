@@ -27,11 +27,24 @@ const (
 	maxWaitMs                    = 30000
 	defaultFallbackTimeoutSec    = 900
 	defaultFallbackMaxTimeoutSec = 3600
+	defaultMaxQueuedJobs         = 20
+	defaultMaxQueueWaitSec       = 1800
 	tailScanChunkSize            = 64 * 1024
 )
 
-// ErrJobNotFound indicates that the requested job ID does not exist or was pruned.
-var ErrJobNotFound = fmt.Errorf("job %w", os.ErrNotExist)
+var (
+	// ErrJobNotFound indicates that the requested job ID does not exist or was pruned.
+	ErrJobNotFound = fmt.Errorf("job %w", os.ErrNotExist)
+
+	// ErrQueueFull indicates the bounded build queue has reached its maximum capacity.
+	ErrQueueFull = errors.New("build queue is full")
+
+	// ErrConcurrencyBusy indicates the global concurrent build slot limit is reached under fail_fast policy.
+	ErrConcurrencyBusy = errors.New("global build concurrency limit reached")
+
+	// ErrInvalidQueuePolicy indicates an unsupported queue_policy value.
+	ErrInvalidQueuePolicy = errors.New("invalid queue_policy")
+)
 
 type jobRecord struct {
 	mu         sync.Mutex
@@ -85,6 +98,8 @@ func (w *jobLogWriter) Write(p []byte) (int, error) {
 type HostJobRequest struct {
 	LockKey        string
 	Exclusive      bool
+	UsesSlot       bool
+	QueuePolicy    string
 	Cwd            string
 	Command        string
 	Argv           []string
@@ -95,8 +110,18 @@ type HostJobRequest struct {
 	OnSuccess      func()
 }
 
-// Manager orchestrates remote Mac job execution, workspace locking, timeout/cancellation,
-// persistent UTF-8 log streaming, and log retention pruning.
+type queuedEntry struct {
+	job          *jobRecord
+	spec         jobLaunchSpec
+	usesSlot     bool
+	lockAcquired bool
+	release      func()
+	queueTimer   *time.Timer
+	removed      bool
+}
+
+// Manager orchestrates remote Mac job execution, workspace locking, concurrency queueing,
+// timeout/cancellation, persistent UTF-8 log streaming, and log retention pruning.
 type Manager struct {
 	workspaceRoot     string
 	stateDir          string
@@ -115,6 +140,15 @@ type Manager struct {
 	pruneMu sync.Mutex
 	mu      sync.Mutex
 	jobs    map[string]*jobRecord
+
+	// Lock ordering invariant: never hold job.mu, m.mu, or LockManager.mu while acquiring schedMu;
+	// order is always schedMu -> locks / m.mu / job.mu, and release() is always called outside schedMu.
+	schedMu       sync.Mutex
+	maxConcurrent int
+	maxQueued     int
+	maxQueueWait  time.Duration
+	runningSlots  int
+	queue         []*queuedEntry
 }
 
 // NewManager creates a job Manager configured for workspace containment, environment
@@ -145,7 +179,7 @@ func NewManager(
 		envCopy = HydrateEnv(nil, nil)
 	}
 
-	return &Manager{
+	mgr := &Manager{
 		workspaceRoot:     workspaceRoot,
 		stateDir:          stateDir,
 		jobsDir:           filepath.Join(stateDir, "jobs"),
@@ -156,7 +190,137 @@ func NewManager(
 		retentionCount:    retentionCount,
 		retentionDays:     retentionDays,
 		jobs:              make(map[string]*jobRecord),
+		maxQueued:         defaultMaxQueuedJobs,
+		maxQueueWait:      time.Duration(defaultMaxQueueWaitSec) * time.Second,
 	}
+	locks.SetOnRelease(func(string) { mgr.triggerDispatch() })
+	return mgr
+}
+
+// SetQueueConfig configures global build concurrency slots, queue depth, and queue wait timeout.
+// When maxConcurrent <= 0, global build slots remain unlimited while queue_policy="wait" still works.
+func (m *Manager) SetQueueConfig(maxConcurrent, maxQueued, maxQueueWaitSec int) {
+	if maxQueued <= 0 {
+		maxQueued = defaultMaxQueuedJobs
+	}
+	if maxQueueWaitSec <= 0 {
+		maxQueueWaitSec = defaultMaxQueueWaitSec
+	}
+
+	m.schedMu.Lock()
+	m.maxConcurrent = maxConcurrent
+	m.maxQueued = maxQueued
+	m.maxQueueWait = time.Duration(maxQueueWaitSec) * time.Second
+	m.schedMu.Unlock()
+
+	if m.locks != nil {
+		m.locks.SetOnRelease(func(string) { m.triggerDispatch() })
+	}
+	m.triggerDispatch()
+}
+
+// QueuedJobs returns metadata for all currently queued jobs in FIFO order.
+func (m *Manager) QueuedJobs() []protocol.JobInfo {
+	m.schedMu.Lock()
+	out := make([]protocol.JobInfo, 0, len(m.queue))
+	for i, entry := range m.queue {
+		entry.job.mu.Lock()
+		if entry.job.info.Status == protocol.JobQueued {
+			snap := copyJobMetadataLocked(entry.job)
+			snap.QueuePosition = i + 1
+			out = append(out, snap)
+		}
+		entry.job.mu.Unlock()
+	}
+	m.schedMu.Unlock()
+	return out
+}
+
+// ConcurrencyStatus returns current build slot and queue depth metrics.
+func (m *Manager) ConcurrencyStatus() protocol.ConcurrencyInfo {
+	m.schedMu.Lock()
+	maxQ := m.maxQueued
+	if maxQ <= 0 {
+		maxQ = defaultMaxQueuedJobs
+	}
+	info := protocol.ConcurrencyInfo{
+		MaxConcurrentJobs: m.maxConcurrent,
+		RunningSlots:      m.runningSlots,
+		QueuedCount:       len(m.queue),
+		MaxQueuedJobs:     maxQ,
+	}
+	m.schedMu.Unlock()
+	return info
+}
+
+// CancelAllActiveAndQueued cancels all queued and running jobs in parallel, waiting until
+// all finish or ctx is cancelled, and returns the total number of jobs cancelled.
+func (m *Manager) CancelAllActiveAndQueued(ctx context.Context) int {
+	var releases []func()
+	var cancelledQueued int64
+
+	m.schedMu.Lock()
+	now := time.Now().UTC()
+	for _, entry := range m.queue {
+		if entry.removed {
+			continue
+		}
+		entry.removed = true
+		if entry.queueTimer != nil {
+			entry.queueTimer.Stop()
+		}
+		entry.job.mu.Lock()
+		if entry.job.info.Status == protocol.JobQueued {
+			finishJobTerminalLocked(entry.job, protocol.JobCancelled, nil, now)
+			cancelledQueued++
+		}
+		entry.job.mu.Unlock()
+		if entry.lockAcquired && entry.release != nil {
+			releases = append(releases, entry.release)
+			entry.release = nil
+		}
+	}
+	m.queue = nil
+	m.schedMu.Unlock()
+
+	for _, rel := range releases {
+		rel()
+	}
+
+	m.mu.Lock()
+	running := make([]*jobRecord, 0, len(m.jobs))
+	for _, j := range m.jobs {
+		running = append(running, j)
+	}
+	m.mu.Unlock()
+
+	var wg sync.WaitGroup
+	var cancelledRunning atomic.Int64
+	for _, j := range running {
+		j.mu.Lock()
+		isRunning := j.info.Status == protocol.JobRunning
+		if isRunning {
+			j.requestCancel()
+		}
+		j.mu.Unlock()
+		if !isRunning {
+			continue
+		}
+		wg.Add(1)
+		go func(rec *jobRecord) {
+			defer wg.Done()
+			select {
+			case <-rec.done:
+				if m.snapshotMetadata(rec).Status == protocol.JobCancelled {
+					cancelledRunning.Add(1)
+				}
+			case <-ctx.Done():
+			}
+		}(j)
+	}
+	wg.Wait()
+
+	return int(cancelledQueued + cancelledRunning.Load())
 }
 
 // SetEnvStore configures a dynamic EnvStore read by subsequent workspace and host jobs.
@@ -189,18 +353,38 @@ func (m *Manager) currentBaseEnv() []string {
 }
 
 type jobLaunchSpec struct {
-	scopeID    string
-	lockKey    string
-	lockKind   string
-	exclusive  bool
-	cwd        string
-	command    string
-	argv       []string
-	cmdDisplay string
-	env        map[string]string
-	timeoutSec int
-	waitMs     int
-	onSuccess  func()
+	scopeID     string
+	lockKey     string
+	lockKind    string
+	exclusive   bool
+	usesSlot    bool
+	queuePolicy string
+	cwd         string
+	command     string
+	argv        []string
+	cmdDisplay  string
+	env         map[string]string
+	timeoutSec  int
+	waitMs      int
+	onSuccess   func()
+}
+
+func normalizeQueuePolicy(raw string) (string, error) {
+	p := strings.ToLower(strings.TrimSpace(raw))
+	switch p {
+	case "", "auto":
+		return "auto", nil
+	case "wait":
+		return "wait", nil
+	case "fail_fast":
+		return "fail_fast", nil
+	default:
+		return "", fmt.Errorf("%w: %q (must be auto, wait, or fail_fast)", ErrInvalidQueuePolicy, raw)
+	}
+}
+
+func isTerminalJobStatus(status protocol.JobStatus) bool {
+	return status != protocol.JobRunning && status != protocol.JobQueued
 }
 
 func validateJobCommand(command string, argv []string) (string, error) {
@@ -243,6 +427,10 @@ func (m *Manager) Start(ctx context.Context, req protocol.JobStartRequest) (prot
 			return protocol.JobInfo{}, err
 		}
 	}
+	queuePolicy, err := normalizeQueuePolicy(req.QueuePolicy)
+	if err != nil {
+		return protocol.JobInfo{}, err
+	}
 
 	wsDir, err := security.ResolveContainedPath(m.workspaceRoot, req.WorkspaceID)
 	if err != nil {
@@ -269,17 +457,19 @@ func (m *Manager) Start(ctx context.Context, req protocol.JobStartRequest) (prot
 	}
 
 	return m.startJobInternal(ctx, jobLaunchSpec{
-		scopeID:    req.WorkspaceID,
-		lockKey:    req.WorkspaceID,
-		lockKind:   "job",
-		exclusive:  req.IsExclusive(),
-		cwd:        cwd,
-		command:    req.Command,
-		argv:       req.Argv,
-		cmdDisplay: cmdDisplay,
-		env:        req.Env,
-		timeoutSec: req.TimeoutSec,
-		waitMs:     req.WaitMs,
+		scopeID:     req.WorkspaceID,
+		lockKey:     req.WorkspaceID,
+		lockKind:    "job",
+		exclusive:   req.IsExclusive(),
+		usesSlot:    req.IsExclusive(),
+		queuePolicy: queuePolicy,
+		cwd:         cwd,
+		command:     req.Command,
+		argv:        req.Argv,
+		cmdDisplay:  cmdDisplay,
+		env:         req.Env,
+		timeoutSec:  req.TimeoutSec,
+		waitMs:      req.WaitMs,
 	})
 }
 
@@ -301,6 +491,10 @@ func (m *Manager) StartHostJob(ctx context.Context, req HostJobRequest) (protoco
 		if err := CheckSudoBlocked(req.Command, req.Argv); err != nil {
 			return protocol.JobInfo{}, err
 		}
+	}
+	queuePolicy, err := normalizeQueuePolicy(req.QueuePolicy)
+	if err != nil {
+		return protocol.JobInfo{}, err
 	}
 
 	lockKey := strings.TrimSpace(req.LockKey)
@@ -341,19 +535,45 @@ func (m *Manager) StartHostJob(ctx context.Context, req HostJobRequest) (protoco
 	}
 
 	return m.startJobInternal(ctx, jobLaunchSpec{
-		scopeID:    lockKey,
-		lockKey:    lockKey,
-		lockKind:   "host_job",
-		exclusive:  req.Exclusive,
-		cwd:        cwd,
-		command:    req.Command,
-		argv:       req.Argv,
-		cmdDisplay: cmdDisplay,
-		env:        envOverrides,
-		timeoutSec: req.TimeoutSec,
-		waitMs:     req.WaitMs,
-		onSuccess:  req.OnSuccess,
+		scopeID:     lockKey,
+		lockKey:     lockKey,
+		lockKind:    "host_job",
+		exclusive:   req.Exclusive,
+		usesSlot:    req.UsesSlot,
+		queuePolicy: queuePolicy,
+		cwd:         cwd,
+		command:     req.Command,
+		argv:        req.Argv,
+		cmdDisplay:  cmdDisplay,
+		env:         envOverrides,
+		timeoutSec:  req.TimeoutSec,
+		waitMs:      req.WaitMs,
+		onSuccess:   req.OnSuccess,
 	})
+}
+
+func newJobRecord(info protocol.JobInfo, logPath string) *jobRecord {
+	return &jobRecord{
+		info:     info,
+		logPath:  logPath,
+		cancelCh: make(chan struct{}),
+		waitDone: make(chan struct{}),
+		done:     make(chan struct{}),
+		notifyCh: make(chan struct{}),
+	}
+}
+
+func (m *Manager) prepareCmd(spec jobLaunchSpec, job *jobRecord) *exec.Cmd {
+	mergedEnv := mergeJobEnv(m.currentBaseEnv(), spec.env)
+	cmd := buildCommandWithEnv(spec.command, spec.argv, mergedEnv)
+	cmd.Dir = spec.cwd
+	cmd.Env = mergedEnv
+	cmd.Stdin = nil
+	configureCmd(cmd)
+	writer := &jobLogWriter{job: job}
+	cmd.Stdout = writer
+	cmd.Stderr = writer
+	return cmd
 }
 
 func (m *Manager) startJobInternal(ctx context.Context, spec jobLaunchSpec) (protocol.JobInfo, error) {
@@ -368,6 +588,7 @@ func (m *Manager) startJobInternal(ctx context.Context, spec jobLaunchSpec) (pro
 	if timeoutSec > m.maxTimeoutSec {
 		timeoutSec = m.maxTimeoutSec
 	}
+	spec.timeoutSec = timeoutSec
 
 	waitMs := spec.waitMs
 	if waitMs < 0 {
@@ -376,45 +597,38 @@ func (m *Manager) startJobInternal(ctx context.Context, spec jobLaunchSpec) (pro
 	if waitMs > maxWaitMs {
 		waitMs = maxWaitMs
 	}
+	spec.waitMs = waitMs
 
-	startedAt := time.Now().UTC()
-	jobID := m.nextJobID(startedAt)
+	now := time.Now().UTC()
+	jobID := m.nextJobID(now)
+	logPath := filepath.Join(m.jobsDir, jobID+".log")
 
 	release := func() {}
-	if spec.exclusive {
-		var lockErr error
-		release, lockErr = m.locks.TryAcquireLock(spec.lockKey, protocol.BlockingInfo{
-			BlockingKind:  spec.lockKind,
-			BlockingJobID: jobID,
-			Command:       spec.cmdDisplay,
-			StartedAt:     startedAt,
-		})
-		if lockErr != nil {
-			return protocol.JobInfo{}, lockErr
-		}
-	}
+	var queued bool
+	var job *jobRecord
 
-	logPath := filepath.Join(m.jobsDir, jobID+".log")
-	job := &jobRecord{
-		info: protocol.JobInfo{
+	if spec.exclusive || spec.usesSlot {
+		var schedErr error
+		job, release, queued, schedErr = m.scheduleOrAcquire(jobID, logPath, now, spec)
+		if schedErr != nil {
+			return protocol.JobInfo{}, schedErr
+		}
+	} else {
+		job = newJobRecord(protocol.JobInfo{
 			JobID:       jobID,
 			WorkspaceID: spec.scopeID,
 			Command:     spec.cmdDisplay,
 			Status:      protocol.JobRunning,
-			StartedAt:   startedAt,
-		},
-		logPath:  logPath,
-		cancelCh: make(chan struct{}),
-		waitDone: make(chan struct{}),
-		done:     make(chan struct{}),
-		notifyCh: make(chan struct{}),
+			StartedAt:   now,
+		}, logPath)
+		m.mu.Lock()
+		m.jobs[jobID] = job
+		m.mu.Unlock()
 	}
 
-	// Register jobID before creating the log file on disk so any concurrent pruneLogs
-	// observing <jobID>.log via os.ReadDir is guaranteed to see it as running in m.jobs.
-	m.mu.Lock()
-	m.jobs[jobID] = job
-	m.mu.Unlock()
+	if queued {
+		return m.waitForJobOrCtx(ctx, job, jobID, waitMs, true)
+	}
 
 	cleanupFailedStart := func() {
 		m.mu.Lock()
@@ -432,7 +646,7 @@ func (m *Manager) startJobInternal(ctx context.Context, spec jobLaunchSpec) (pro
 		job.mu.Unlock()
 
 		_ = os.Remove(logPath)
-		release()
+		m.finishSlotAndRelease(spec.usesSlot, release)
 	}
 
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
@@ -444,23 +658,24 @@ func (m *Manager) startJobInternal(ctx context.Context, spec jobLaunchSpec) (pro
 	job.logFile = logFile
 	job.mu.Unlock()
 
-	mergedEnv := mergeJobEnv(m.currentBaseEnv(), spec.env)
-	cmd := buildCommandWithEnv(spec.command, spec.argv, mergedEnv)
-	cmd.Dir = spec.cwd
-	cmd.Env = mergedEnv
-	cmd.Stdin = nil
-	configureCmd(cmd)
-	writer := &jobLogWriter{job: job}
-	cmd.Stdout = writer
-	cmd.Stderr = writer
-
+	cmd := m.prepareCmd(spec, job)
 	if err := cmd.Start(); err != nil {
 		cleanupFailedStart()
 		return protocol.JobInfo{}, fmt.Errorf("start command: %w", err)
 	}
 
-	go m.superviseJob(job, cmd, timeoutSec, release, spec.onSuccess)
+	go m.superviseJob(job, cmd, timeoutSec, spec.usesSlot, release, spec.onSuccess)
 
+	return m.waitForJobOrCtx(ctx, job, jobID, waitMs, false)
+}
+
+func (m *Manager) waitForJobOrCtx(
+	ctx context.Context,
+	job *jobRecord,
+	jobID string,
+	waitMs int,
+	cancelIfQueued bool,
+) (protocol.JobInfo, error) {
 	if waitMs > 0 {
 		timer := time.NewTimer(time.Duration(waitMs) * time.Millisecond)
 		select {
@@ -469,11 +684,390 @@ func (m *Manager) startJobInternal(ctx context.Context, spec jobLaunchSpec) (pro
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
+			if cancelIfQueued {
+				_ = m.cancelQueuedIfStillQueued(jobID)
+			}
 			return m.snapshotWithInlineOutput(job), ctx.Err()
 		}
 	}
-
 	return m.snapshotWithInlineOutput(job), nil
+}
+
+func (m *Manager) registerJob(rec *jobRecord) *jobRecord {
+	m.mu.Lock()
+	m.jobs[rec.info.JobID] = rec
+	m.mu.Unlock()
+	return rec
+}
+
+func (m *Manager) scheduleOrAcquire(
+	jobID, logPath string,
+	now time.Time,
+	spec jobLaunchSpec,
+) (job *jobRecord, release func(), queued bool, err error) {
+	release = func() {}
+
+	m.schedMu.Lock()
+	defer m.schedMu.Unlock()
+
+	slotAvailable := !spec.usesSlot || m.maxConcurrent <= 0 || m.runningSlots < m.maxConcurrent
+	maxQ := m.maxQueued
+	if maxQ <= 0 {
+		maxQ = defaultMaxQueuedJobs
+	}
+	waitDur := m.maxQueueWait
+	if waitDur <= 0 {
+		waitDur = time.Duration(defaultMaxQueueWaitSec) * time.Second
+	}
+
+	enqueue := func(lockAcquired bool, rel func()) *jobRecord {
+		qt := now
+		rec := m.registerJob(newJobRecord(protocol.JobInfo{
+			JobID:         jobID,
+			WorkspaceID:   spec.scopeID,
+			Command:       spec.cmdDisplay,
+			Status:        protocol.JobQueued,
+			QueuedAt:      &qt,
+			QueuePosition: len(m.queue) + 1,
+		}, logPath))
+
+		entry := &queuedEntry{
+			job:          rec,
+			spec:         spec,
+			usesSlot:     spec.usesSlot,
+			lockAcquired: lockAcquired,
+			release:      rel,
+		}
+		entry.queueTimer = time.AfterFunc(waitDur, func() {
+			m.handleQueueTimeout(entry)
+		})
+		m.queue = append(m.queue, entry)
+		return rec
+	}
+
+	startImmediate := func(rel func()) *jobRecord {
+		if spec.usesSlot {
+			m.runningSlots++
+		}
+		return m.registerJob(newJobRecord(protocol.JobInfo{
+			JobID:       jobID,
+			WorkspaceID: spec.scopeID,
+			Command:     spec.cmdDisplay,
+			Status:      protocol.JobRunning,
+			StartedAt:   now,
+		}, logPath))
+	}
+
+	if spec.exclusive {
+		if busyErr := m.locks.checkBusy(spec.lockKey); busyErr != nil {
+			// Case 3: lock busy.
+			if spec.queuePolicy != "wait" {
+				return nil, nil, false, busyErr
+			}
+			if len(m.queue) >= maxQ {
+				return nil, nil, false, ErrQueueFull
+			}
+			return enqueue(false, nil), nil, true, nil
+		}
+
+		if !slotAvailable {
+			if spec.queuePolicy == "fail_fast" {
+				return nil, nil, false, ErrConcurrencyBusy
+			}
+			if len(m.queue) >= maxQ {
+				return nil, nil, false, ErrQueueFull
+			}
+		}
+
+		kind := spec.lockKind
+		if !slotAvailable {
+			kind = "queued_job"
+		}
+		rel, lockErr := m.locks.TryAcquireLock(spec.lockKey, protocol.BlockingInfo{
+			BlockingKind:  kind,
+			BlockingJobID: jobID,
+			Command:       spec.cmdDisplay,
+			StartedAt:     now,
+		})
+		if lockErr != nil {
+			if spec.queuePolicy != "wait" {
+				return nil, nil, false, lockErr
+			}
+			if len(m.queue) >= maxQ {
+				return nil, nil, false, ErrQueueFull
+			}
+			return enqueue(false, nil), nil, true, nil
+		}
+
+		if !slotAvailable {
+			// Case 2: lock acquired, global slots full.
+			return enqueue(true, rel), nil, true, nil
+		}
+
+		// Case 1: lock acquired and slot available (fast path).
+		return startImmediate(rel), rel, false, nil
+	}
+
+	// Non-exclusive but slot-counted job.
+	if !slotAvailable {
+		if spec.queuePolicy == "fail_fast" {
+			return nil, nil, false, ErrConcurrencyBusy
+		}
+		if len(m.queue) >= maxQ {
+			return nil, nil, false, ErrQueueFull
+		}
+		return enqueue(false, nil), nil, true, nil
+	}
+
+	return startImmediate(release), release, false, nil
+}
+
+func (m *Manager) renumberQueueLocked() {
+	for i, entry := range m.queue {
+		pos := i + 1
+		entry.job.mu.Lock()
+		if entry.job.info.Status == protocol.JobQueued && entry.job.info.QueuePosition != pos {
+			entry.job.info.QueuePosition = pos
+			entry.job.broadcastLocked()
+		}
+		entry.job.mu.Unlock()
+	}
+}
+
+func (m *Manager) dispatchLocked() []*queuedEntry {
+	if len(m.queue) == 0 {
+		return nil
+	}
+
+	var launched []*queuedEntry
+	kept := make([]*queuedEntry, 0, len(m.queue))
+	now := time.Now().UTC()
+
+	for _, entry := range m.queue {
+		if entry.removed {
+			continue
+		}
+		slotAvailable := !entry.usesSlot || m.maxConcurrent <= 0 || m.runningSlots < m.maxConcurrent
+		if !slotAvailable {
+			kept = append(kept, entry)
+			continue
+		}
+
+		if entry.spec.exclusive {
+			if entry.lockAcquired {
+				m.locks.updateBlockingInfo(entry.spec.lockKey, entry.job.info.JobID, entry.spec.lockKind, now)
+			} else {
+				rel, err := m.locks.TryAcquireLock(entry.spec.lockKey, protocol.BlockingInfo{
+					BlockingKind:  entry.spec.lockKind,
+					BlockingJobID: entry.job.info.JobID,
+					Command:       entry.spec.cmdDisplay,
+					StartedAt:     now,
+				})
+				if err != nil {
+					// Keep scanning so busy workspaces never head-of-line block idle workspaces.
+					kept = append(kept, entry)
+					continue
+				}
+				entry.release = rel
+				entry.lockAcquired = true
+			}
+		}
+
+		entry.removed = true
+		if entry.queueTimer != nil {
+			entry.queueTimer.Stop()
+		}
+		if entry.usesSlot {
+			m.runningSlots++
+		}
+
+		entry.job.mu.Lock()
+		entry.job.info.Status = protocol.JobRunning
+		entry.job.info.QueuePosition = 0
+		entry.job.info.StartedAt = now
+		entry.job.broadcastLocked()
+		entry.job.mu.Unlock()
+
+		launched = append(launched, entry)
+	}
+
+	m.queue = kept
+	m.renumberQueueLocked()
+	return launched
+}
+
+func (m *Manager) triggerDispatch() {
+	m.schedMu.Lock()
+	toLaunch := m.dispatchLocked()
+	m.schedMu.Unlock()
+	m.launchEntries(toLaunch)
+}
+
+func (m *Manager) finishSlotAndRelease(usesSlot bool, release func()) {
+	if release != nil {
+		release()
+	}
+	m.schedMu.Lock()
+	if usesSlot && m.runningSlots > 0 {
+		m.runningSlots--
+	}
+	toLaunch := m.dispatchLocked()
+	m.schedMu.Unlock()
+	m.launchEntries(toLaunch)
+}
+
+func (m *Manager) launchEntries(entries []*queuedEntry) {
+	for len(entries) > 0 {
+		var nextBatch []*queuedEntry
+		for _, entry := range entries {
+			if !m.launchSingleQueuedEntry(entry) {
+				if entry.release != nil {
+					entry.release()
+				}
+				m.schedMu.Lock()
+				if entry.usesSlot && m.runningSlots > 0 {
+					m.runningSlots--
+				}
+				more := m.dispatchLocked()
+				m.schedMu.Unlock()
+				nextBatch = append(nextBatch, more...)
+			}
+		}
+		entries = nextBatch
+	}
+}
+
+func finishJobTerminalLocked(job *jobRecord, status protocol.JobStatus, exitCode *int, finishedAt time.Time) {
+	job.info.Status = status
+	job.info.QueuePosition = 0
+	if exitCode != nil {
+		v := *exitCode
+		job.info.ExitCode = &v
+	}
+	job.info.FinishedAt = &finishedAt
+	job.info.DurationMs = 0
+	job.broadcastLocked()
+	close(job.done)
+}
+
+func (m *Manager) launchSingleQueuedEntry(entry *queuedEntry) bool {
+	job := entry.job
+
+	job.mu.Lock()
+	var cancelled bool
+	select {
+	case <-job.cancelCh:
+		cancelled = true
+	default:
+	}
+	if cancelled {
+		finishJobTerminalLocked(job, protocol.JobCancelled, nil, time.Now().UTC())
+		job.mu.Unlock()
+		return false
+	}
+
+	logFile, err := os.OpenFile(job.logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		exitCode := -1
+		finishJobTerminalLocked(job, protocol.JobFailed, &exitCode, time.Now().UTC())
+		job.mu.Unlock()
+		return false
+	}
+	job.logFile = logFile
+	job.mu.Unlock()
+
+	cmd := m.prepareCmd(entry.spec, job)
+	if err := cmd.Start(); err != nil {
+		exitCode := -1
+		msg := fmt.Sprintf("start command: %v\n", err)
+		job.mu.Lock()
+		if job.logFile != nil {
+			if n, werr := job.logFile.Write([]byte(msg)); werr == nil && n > 0 {
+				job.info.LogSize += int64(n)
+			}
+			_ = job.logFile.Close()
+			job.logFile = nil
+		}
+		finishJobTerminalLocked(job, protocol.JobFailed, &exitCode, time.Now().UTC())
+		job.mu.Unlock()
+		return false
+	}
+
+	go m.superviseJob(job, cmd, entry.spec.timeoutSec, entry.usesSlot, entry.release, entry.spec.onSuccess)
+	return true
+}
+
+func (m *Manager) removeAndFinishQueuedEntry(
+	match func(*queuedEntry) bool,
+	status protocol.JobStatus,
+	logNote string,
+	stopTimer bool,
+) (protocol.JobInfo, bool) {
+	m.schedMu.Lock()
+	idx := -1
+	var entry *queuedEntry
+	for i, e := range m.queue {
+		if !e.removed && match(e) {
+			idx = i
+			entry = e
+			break
+		}
+	}
+	if idx < 0 {
+		m.schedMu.Unlock()
+		return protocol.JobInfo{}, false
+	}
+
+	entry.removed = true
+	if stopTimer && entry.queueTimer != nil {
+		entry.queueTimer.Stop()
+	}
+	m.queue = append(m.queue[:idx], m.queue[idx+1:]...)
+	m.renumberQueueLocked()
+	rel := entry.release
+	entry.release = nil
+
+	now := time.Now().UTC()
+	entry.job.mu.Lock()
+	if entry.job.info.Status == protocol.JobQueued {
+		if logNote != "" {
+			if writeErr := os.WriteFile(entry.job.logPath, []byte(logNote), 0o644); writeErr == nil {
+				entry.job.info.LogSize = int64(len(logNote))
+			}
+		}
+		finishJobTerminalLocked(entry.job, status, nil, now)
+	}
+	snap := copyJobMetadataLocked(entry.job)
+	entry.job.mu.Unlock()
+	m.schedMu.Unlock()
+
+	if rel != nil {
+		rel()
+	}
+	m.triggerDispatch()
+	return snap, true
+}
+
+func (m *Manager) cancelQueuedIfStillQueued(jobID string) bool {
+	_, ok := m.removeAndFinishQueuedEntry(
+		func(e *queuedEntry) bool { return e.job.info.JobID == jobID },
+		protocol.JobCancelled,
+		"",
+		true,
+	)
+	return ok
+}
+
+func (m *Manager) handleQueueTimeout(entry *queuedEntry) {
+	_, ok := m.removeAndFinishQueuedEntry(
+		func(e *queuedEntry) bool { return e == entry },
+		protocol.JobTimedOut,
+		"job timed out waiting in build queue\n",
+		false,
+	)
+	if ok {
+		m.pruneLogs(entry.job.info.JobID)
+	}
 }
 
 // Get returns current metadata for jobID without inline log output.
@@ -510,11 +1104,20 @@ func (m *Manager) ActiveJobs() []protocol.JobInfo {
 	return active
 }
 
-// Cancel terminates a running job's process tree and waits for completion.
+// Cancel terminates a queued or running job and waits for completion.
 func (m *Manager) Cancel(jobID string) (protocol.JobInfo, error) {
 	job, err := m.lookupJob(jobID)
 	if err != nil {
 		return protocol.JobInfo{}, err
+	}
+
+	if snap, ok := m.removeAndFinishQueuedEntry(
+		func(e *queuedEntry) bool { return e.job == job },
+		protocol.JobCancelled,
+		"",
+		true,
+	); ok {
+		return snap, nil
 	}
 
 	job.mu.Lock()
@@ -630,7 +1233,8 @@ func (m *Manager) readLogsAttempt(
 
 	total := job.info.LogSize
 	status := job.info.Status
-	finished = status != protocol.JobRunning
+	queuePos := job.info.QueuePosition
+	finished = isTerminalJobStatus(status)
 	notifyCh = job.notifyCh
 	grew = total > initialSize
 
@@ -655,14 +1259,15 @@ func (m *Manager) readLogsAttempt(
 		}
 		nextOff := startOff + int64(len(rawTail))
 		return protocol.JobLogsResponse{
-			JobID:      job.info.JobID,
-			Status:     status,
-			ExitCode:   exitCode,
-			Offset:     startOff,
-			NextOffset: nextOff,
-			EOF:        finished && nextOff >= total,
-			Content:    string(rawTail),
-			TotalBytes: total,
+			JobID:         job.info.JobID,
+			Status:        status,
+			QueuePosition: queuePos,
+			ExitCode:      exitCode,
+			Offset:        startOff,
+			NextOffset:    nextOff,
+			EOF:           finished && nextOff >= total,
+			Content:       string(rawTail),
+			TotalBytes:    total,
 		}, notifyCh, finished, false, grew, nil
 	}
 
@@ -692,18 +1297,19 @@ func (m *Manager) readLogsAttempt(
 
 	nextOff := effOffset + int64(len(raw))
 	return protocol.JobLogsResponse{
-		JobID:      job.info.JobID,
-		Status:     status,
-		ExitCode:   exitCode,
-		Offset:     effOffset,
-		NextOffset: nextOff,
-		EOF:        finished && nextOff >= total,
-		Content:    string(raw),
-		TotalBytes: total,
+		JobID:         job.info.JobID,
+		Status:        status,
+		QueuePosition: queuePos,
+		ExitCode:      exitCode,
+		Offset:        effOffset,
+		NextOffset:    nextOff,
+		EOF:           finished && nextOff >= total,
+		Content:       string(raw),
+		TotalBytes:    total,
 	}, notifyCh, finished, false, grew, nil
 }
 
-func (m *Manager) superviseJob(job *jobRecord, cmd *exec.Cmd, timeoutSec int, release func(), onSuccess func()) {
+func (m *Manager) superviseJob(job *jobRecord, cmd *exec.Cmd, timeoutSec int, usesSlot bool, release func(), onSuccess func()) {
 	waitErrCh := make(chan error, 1)
 	go func() {
 		err := cmd.Wait()
@@ -751,7 +1357,7 @@ func (m *Manager) superviseJob(job *jobRecord, cmd *exec.Cmd, timeoutSec int, re
 		finalStatus = protocol.JobFailed
 	}
 	durationMs := finishedAt.Sub(job.info.StartedAt).Milliseconds()
-	if durationMs < 0 {
+	if durationMs < 0 || job.info.StartedAt.IsZero() {
 		durationMs = 0
 	}
 	job.mu.Unlock()
@@ -760,9 +1366,9 @@ func (m *Manager) superviseJob(job *jobRecord, cmd *exec.Cmd, timeoutSec int, re
 		onSuccess()
 	}
 
-	// Release workspace lock and prune old logs before signalling job completion so callers
-	// observing completion can immediately start a new exclusive job or inspect retained logs.
-	release()
+	// Release workspace lock, free build slot, dispatch queued successors, and prune old logs
+	// before signalling job completion so callers observing completion see freed capacity immediately.
+	m.finishSlotAndRelease(usesSlot, release)
 	m.pruneLogs(job.info.JobID)
 
 	job.mu.Lock()
@@ -800,7 +1406,7 @@ func (m *Manager) pruneLogs(protectedJobID string) {
 			continue
 		}
 		j.mu.Lock()
-		if j.info.Status == protocol.JobRunning {
+		if !isTerminalJobStatus(j.info.Status) {
 			runningIDs[id] = struct{}{}
 		}
 		j.mu.Unlock()
@@ -923,7 +1529,7 @@ func (m *Manager) snapshotWithInlineOutput(job *jobRecord) protocol.JobInfo {
 	if truncated {
 		raw = trimIncompleteUTF8Head(raw)
 	}
-	finished := job.info.Status != protocol.JobRunning
+	finished := isTerminalJobStatus(job.info.Status)
 	nextOffset := total
 	if !finished {
 		trimmed := trimIncompleteUTF8Tail(raw, true)
@@ -941,6 +1547,10 @@ func (m *Manager) snapshotWithInlineOutput(job *jobRecord) protocol.JobInfo {
 
 func copyJobMetadataLocked(job *jobRecord) protocol.JobInfo {
 	snap := job.info
+	if job.info.QueuedAt != nil {
+		qt := *job.info.QueuedAt
+		snap.QueuedAt = &qt
+	}
 	if job.info.ExitCode != nil {
 		v := *job.info.ExitCode
 		snap.ExitCode = &v
@@ -948,6 +1558,8 @@ func copyJobMetadataLocked(job *jobRecord) protocol.JobInfo {
 	if job.info.FinishedAt != nil {
 		t := *job.info.FinishedAt
 		snap.FinishedAt = &t
+	} else if job.info.Status == protocol.JobQueued || job.info.StartedAt.IsZero() {
+		snap.DurationMs = 0
 	} else {
 		d := time.Since(job.info.StartedAt).Milliseconds()
 		if d < 0 {

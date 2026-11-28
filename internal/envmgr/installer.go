@@ -164,6 +164,8 @@ func (i *Installer) Install(ctx context.Context, req protocol.EnvInstallRequest)
 	info, startErr := i.jobMgr.StartHostJob(ctx, jobs.HostJobRequest{
 		LockKey:        hostInstallLockKey,
 		Exclusive:      true,
+		UsesSlot:       true,
+		QueuePolicy:    req.QueuePolicy,
 		Argv:           argv,
 		TimeoutSec:     timeoutSec,
 		WaitMs:         req.WaitMs,

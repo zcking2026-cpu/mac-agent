@@ -46,14 +46,62 @@ type lockEntry struct {
 
 // LockManager enforces non-blocking fail-fast exclusive locks per workspace ID.
 type LockManager struct {
-	mu    sync.Mutex
-	locks map[string]*lockEntry
+	mu        sync.Mutex
+	locks     map[string]*lockEntry
+	onRelease func(key string)
 }
 
 // NewLockManager constructs a LockManager for coordinating exclusive workspace access.
 func NewLockManager() *LockManager {
 	return &LockManager{
 		locks: make(map[string]*lockEntry),
+	}
+}
+
+// SetOnRelease registers a callback invoked after LockManager.mu is released whenever
+// an active lock entry is deleted by its release closure.
+func (l *LockManager) SetOnRelease(fn func(key string)) {
+	l.mu.Lock()
+	l.onRelease = fn
+	l.mu.Unlock()
+}
+
+// ActiveSyncCount returns the count of active locks held by workspace sync operations.
+func (l *LockManager) ActiveSyncCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	count := 0
+	for _, entry := range l.locks {
+		if entry.info.BlockingKind == "sync" {
+			count++
+		}
+	}
+	return count
+}
+
+func (l *LockManager) checkBusy(key string) error {
+	if err := validateLockKey(key); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if existing, busy := l.locks[key]; busy {
+		return &WorkspaceBusyError{
+			WorkspaceID: key,
+			Blocking:    existing.info,
+		}
+	}
+	return nil
+}
+
+func (l *LockManager) updateBlockingInfo(key, jobID, blockingKind string, startedAt time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if entry, ok := l.locks[key]; ok && entry.info.BlockingJobID == jobID {
+		entry.info.BlockingKind = blockingKind
+		if !startedAt.IsZero() {
+			entry.info.StartedAt = startedAt
+		}
 	}
 }
 
@@ -99,11 +147,18 @@ func (l *LockManager) tryAcquire(key string, info protocol.BlockingInfo) (releas
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			var cb func(string)
+			released := false
 			l.mu.Lock()
 			if l.locks[key] == entry {
 				delete(l.locks, key)
+				released = true
+				cb = l.onRelease
 			}
 			l.mu.Unlock()
+			if released && cb != nil {
+				cb(key)
+			}
 		})
 	}, nil
 }

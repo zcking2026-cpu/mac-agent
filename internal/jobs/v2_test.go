@@ -321,3 +321,52 @@ func TestEnvStoreRefreshUpdatesJobsAndOnSuccessCallback(t *testing.T) {
 		t.Fatalf("concurrent exclusive __host_install__ err = %v, want ErrWorkspaceBusy", err)
 	}
 }
+
+func TestStartHostJobSlotAndQueuePolicy(t *testing.T) {
+	mgr, _, _, _ := newTestManager(t, 20, 7)
+	mgr.SetQueueConfig(1, 5, 60)
+	ctx := context.Background()
+
+	// Invalid queue_policy is rejected on StartHostJob before touching locks/queue.
+	if _, err := mgr.StartHostJob(ctx, HostJobRequest{
+		LockKey:     "__host_install__",
+		Exclusive:   true,
+		UsesSlot:    true,
+		QueuePolicy: "invalid_mode",
+		Command:     "echo nope",
+	}); !errors.Is(err, ErrInvalidQueuePolicy) {
+		t.Fatalf("StartHostJob invalid QueuePolicy err = %v, want ErrInvalidQueuePolicy", err)
+	}
+
+	// Host job with UsesSlot=true occupies the slot; QueuePolicy="wait" queues behind same LockKey.
+	slowArgs := []string{os.Args[0], "-test.run=^TestHelperProcess$", "--", "slow", "200"}
+	first, err := mgr.StartHostJob(ctx, HostJobRequest{
+		LockKey:   "__host_install__",
+		Exclusive: true,
+		UsesSlot:  true,
+		Argv:      slowArgs,
+		Env:       map[string]string{"GO_WANT_HELPER_PROCESS": "1"},
+		WaitMs:    15,
+	})
+	if err != nil || first.Status != protocol.JobRunning {
+		t.Fatalf("first StartHostJob = %+v err=%v", first, err)
+	}
+
+	second, err := mgr.StartHostJob(ctx, HostJobRequest{
+		LockKey:     "__host_install__",
+		Exclusive:   true,
+		UsesSlot:    true,
+		QueuePolicy: "wait",
+		Argv:        []string{os.Args[0], "-test.run=^TestHelperProcess$", "--", "fast", "second-host-ok"},
+		Env:         map[string]string{"GO_WANT_HELPER_PROCESS": "1"},
+		WaitMs:      0,
+	})
+	if err != nil || second.Status != protocol.JobQueued || second.QueuePosition != 1 {
+		t.Fatalf("second StartHostJob wait = %+v err=%v", second, err)
+	}
+
+	logs, content := readLogsUntilEOF(t, mgr, second.JobID)
+	if logs.Status != protocol.JobSucceeded || !strings.Contains(content, "second-host-ok") {
+		t.Fatalf("second StartHostJob logs = %+v content=%q", logs, content)
+	}
+}

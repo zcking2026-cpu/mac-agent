@@ -936,3 +936,539 @@ func TestJobRetentionDoesNotPruneConcurrentlyStartingOrRunningJob(t *testing.T) 
 		t.Fatalf("expected workspace lock released after failed Start, got info=%+v err=%v", recoverInfo, err)
 	}
 }
+
+func readLogsUntilEOF(t *testing.T, mgr *Manager, jobID string) (protocol.JobLogsResponse, string) {
+	t.Helper()
+	var combined strings.Builder
+	var off int64
+	var last protocol.JobLogsResponse
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	for i := 0; i < 20; i++ {
+		resp, err := mgr.ReadLogs(ctx, jobID, off, 0, 0, 5000)
+		if err != nil {
+			t.Fatalf("ReadLogs(%s, off=%d): %v", jobID, off, err)
+		}
+		combined.WriteString(resp.Content)
+		off = resp.NextOffset
+		last = resp
+		if resp.EOF {
+			return last, combined.String()
+		}
+	}
+	t.Fatalf("ReadLogs(%s) did not reach EOF; last=%+v content=%q", jobID, last, combined.String())
+	return last, combined.String()
+}
+
+func TestBuildQueueMultiProjectConcurrencyAndFIFO(t *testing.T) {
+	mgr, locks, _, _ := newTestManager(t, 50, 7)
+	mgr.SetQueueConfig(2, 5, 60)
+
+	// Verify LockManager.SetOnRelease fires outside l.mu and ActiveSyncCount tracks "sync" locks.
+	onReleaseCalled := make(chan string, 2)
+	var syncCountInsideCB int
+	locks.SetOnRelease(func(key string) {
+		syncCountInsideCB = locks.ActiveSyncCount()
+		onReleaseCalled <- key
+	})
+	relSync, err := locks.TryAcquire("ws-sync-probe", protocol.BlockingInfo{
+		BlockingKind: "sync",
+		StartedAt:    time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("TryAcquire sync probe: %v", err)
+	}
+	if got := locks.ActiveSyncCount(); got != 1 {
+		t.Fatalf("ActiveSyncCount = %d, want 1", got)
+	}
+	relSync()
+	select {
+	case k := <-onReleaseCalled:
+		if k != "ws-sync-probe" {
+			t.Fatalf("onRelease key = %q, want ws-sync-probe", k)
+		}
+		if syncCountInsideCB != 0 {
+			t.Fatalf("ActiveSyncCount inside onRelease = %d, want 0", syncCountInsideCB)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for SetOnRelease callback")
+	}
+	// Restore SetQueueConfig's onRelease hook.
+	mgr.SetQueueConfig(2, 5, 60)
+
+	ws1Req := helperJobRequest("ws1", "slow", "350")
+	ws1Req.WaitMs = 20
+	ws1Job, err := mgr.Start(context.Background(), ws1Req)
+	if err != nil || ws1Job.Status != protocol.JobRunning {
+		t.Fatalf("Start ws1: info=%+v err=%v", ws1Job, err)
+	}
+
+	ws2Req := helperJobRequest("ws2", "sleep", "5000")
+	ws2Req.WaitMs = 20
+	ws2Job, err := mgr.Start(context.Background(), ws2Req)
+	if err != nil || ws2Job.Status != protocol.JobRunning {
+		t.Fatalf("Start ws2: info=%+v err=%v", ws2Job, err)
+	}
+	defer func() {
+		_, _ = mgr.Cancel(ws2Job.JobID)
+	}()
+
+	cs := mgr.ConcurrencyStatus()
+	if cs.MaxConcurrentJobs != 2 || cs.RunningSlots != 2 || cs.QueuedCount != 0 || cs.MaxQueuedJobs != 5 {
+		t.Fatalf("ConcurrencyStatus before queue = %+v", cs)
+	}
+
+	// Third project queues automatically under default "auto" policy.
+	ws3Req := helperJobRequest("ws3", "fast", "ws3-ran")
+	ws3Req.WaitMs = 0
+	ws3Job, err := mgr.Start(context.Background(), ws3Req)
+	if err != nil {
+		t.Fatalf("Start ws3 queued: %v", err)
+	}
+	if ws3Job.Status != protocol.JobQueued {
+		t.Fatalf("ws3 Status = %q, want %q", ws3Job.Status, protocol.JobQueued)
+	}
+	if ws3Job.QueuePosition != 1 {
+		t.Fatalf("ws3 QueuePosition = %d, want 1", ws3Job.QueuePosition)
+	}
+	if ws3Job.QueuedAt == nil || ws3Job.QueuedAt.IsZero() {
+		t.Fatalf("ws3 QueuedAt = %v, want non-zero timestamp", ws3Job.QueuedAt)
+	}
+
+	if queued := mgr.QueuedJobs(); len(queued) != 1 || queued[0].JobID != ws3Job.JobID || queued[0].QueuePosition != 1 {
+		t.Fatalf("QueuedJobs = %+v, want [ws3Job]", queued)
+	}
+	if active := mgr.ActiveJobs(); len(active) != 2 {
+		t.Fatalf("ActiveJobs len = %d, want 2 (queued job must not appear in ActiveJobs)", len(active))
+	}
+
+	// ReadLogs on queued job returns Status=queued, QueuePosition=1, EOF=false.
+	qLogs, err := mgr.ReadLogs(context.Background(), ws3Job.JobID, 0, 0, 0, 0)
+	if err != nil {
+		t.Fatalf("ReadLogs queued ws3: %v", err)
+	}
+	if qLogs.Status != protocol.JobQueued || qLogs.QueuePosition != 1 || qLogs.EOF || qLogs.Content != "" {
+		t.Fatalf("ReadLogs queued ws3 = %+v, want queued pos=1 eof=false", qLogs)
+	}
+
+	// ws3 lock must already be held as "queued_job" to protect against concurrent sync.
+	_, lockErr := locks.TryAcquire("ws3", protocol.BlockingInfo{BlockingKind: "sync", StartedAt: time.Now().UTC()})
+	var busyErr *WorkspaceBusyError
+	if !errors.As(lockErr, &busyErr) {
+		t.Fatalf("expected WorkspaceBusyError on queued ws3, got %v", lockErr)
+	}
+	if busyErr.Blocking.BlockingKind != "queued_job" || busyErr.Blocking.BlockingJobID != ws3Job.JobID {
+		t.Fatalf("ws3 Blocking = %+v, want queued_job %q", busyErr.Blocking, ws3Job.JobID)
+	}
+
+	// Wait for ws1 to finish -> ws3 auto-dispatches and completes.
+	ws1Logs, _ := readLogsUntilEOF(t, mgr, ws1Job.JobID)
+	if ws1Logs.Status != protocol.JobSucceeded {
+		t.Fatalf("ws1 final logs = %+v", ws1Logs)
+	}
+
+	ws3Logs, ws3Content := readLogsUntilEOF(t, mgr, ws3Job.JobID)
+	if ws3Logs.Status != protocol.JobSucceeded || !ws3Logs.EOF || !strings.Contains(ws3Content, "ws3-ran") {
+		t.Fatalf("ws3 final logs = %+v content=%q, want succeeded with ws3-ran", ws3Logs, ws3Content)
+	}
+
+	ws3Final, err := mgr.Get(ws3Job.JobID)
+	if err != nil {
+		t.Fatalf("Get ws3 final: %v", err)
+	}
+	if ws3Final.QueuePosition != 0 || ws3Final.StartedAt.IsZero() || ws3Final.QueuedAt == nil {
+		t.Fatalf("ws3 final metadata = %+v", ws3Final)
+	}
+	if queued := mgr.QueuedJobs(); len(queued) != 0 {
+		t.Fatalf("expected empty QueuedJobs after dispatch, got %+v", queued)
+	}
+}
+
+func TestBuildQueueNoHeadOfLineBlocking(t *testing.T) {
+	mgr, locks, _, _ := newTestManager(t, 50, 7)
+	mgr.SetQueueConfig(2, 5, 60)
+
+	ws1Req := helperJobRequest("ws1", "sleep", "5000")
+	ws1Req.WaitMs = 20
+	ws1Job, err := mgr.Start(context.Background(), ws1Req)
+	if err != nil {
+		t.Fatalf("Start ws1: %v", err)
+	}
+	defer func() {
+		_, _ = mgr.Cancel(ws1Job.JobID)
+	}()
+
+	ws2Req := helperJobRequest("ws2", "sleep", "5000")
+	ws2Req.WaitMs = 20
+	ws2Job, err := mgr.Start(context.Background(), ws2Req)
+	if err != nil {
+		t.Fatalf("Start ws2: %v", err)
+	}
+	defer func() {
+		_, _ = mgr.Cancel(ws2Job.JobID)
+	}()
+
+	// Position 1: ws1 follow-up with queue_policy="wait" (blocked by ws1 lock).
+	ws1FollowReq := helperJobRequest("ws1", "fast", "ws1-followup")
+	ws1FollowReq.QueuePolicy = "wait"
+	ws1FollowReq.WaitMs = 0
+	ws1Follow, err := mgr.Start(context.Background(), ws1FollowReq)
+	if err != nil || ws1Follow.Status != protocol.JobQueued || ws1Follow.QueuePosition != 1 {
+		t.Fatalf("Start ws1 followup = %+v err=%v", ws1Follow, err)
+	}
+
+	// Position 2: ws3 with queue_policy="auto" (ws3 lock acquired).
+	ws3Req := helperJobRequest("ws3", "fast", "ws3-no-hol")
+	ws3Req.QueuePolicy = "auto"
+	ws3Req.WaitMs = 0
+	ws3Job, err := mgr.Start(context.Background(), ws3Req)
+	if err != nil || ws3Job.Status != protocol.JobQueued || ws3Job.QueuePosition != 2 {
+		t.Fatalf("Start ws3 = %+v err=%v", ws3Job, err)
+	}
+
+	// Free slot 2 by cancelling ws2 while ws1 is STILL running -> ws3 must dispatch immediately!
+	if _, err := mgr.Cancel(ws2Job.JobID); err != nil {
+		t.Fatalf("Cancel ws2: %v", err)
+	}
+
+	ws3Logs, ws3Content := readLogsUntilEOF(t, mgr, ws3Job.JobID)
+	if ws3Logs.Status != protocol.JobSucceeded || !strings.Contains(ws3Content, "ws3-no-hol") {
+		t.Fatalf("ws3 logs = %+v content=%q, want succeeded ws3-no-hol without head-of-line blocking", ws3Logs, ws3Content)
+	}
+
+	// ws1 follow-up must still be queued at position 1 while ws1 is running.
+	stillQueued, err := mgr.Get(ws1Follow.JobID)
+	if err != nil {
+		t.Fatalf("Get ws1Follow: %v", err)
+	}
+	if stillQueued.Status != protocol.JobQueued || stillQueued.QueuePosition != 1 {
+		t.Fatalf("ws1Follow = %+v, want still queued at pos 1", stillQueued)
+	}
+
+	// Cancelling ws1 wakes ws1Follow immediately.
+	if _, err := mgr.Cancel(ws1Job.JobID); err != nil {
+		t.Fatalf("Cancel ws1: %v", err)
+	}
+	ws1FollowLogs, ws1FollowContent := readLogsUntilEOF(t, mgr, ws1Follow.JobID)
+	if ws1FollowLogs.Status != protocol.JobSucceeded || !strings.Contains(ws1FollowContent, "ws1-followup") {
+		t.Fatalf("ws1Follow logs = %+v content=%q, want succeeded ws1-followup", ws1FollowLogs, ws1FollowContent)
+	}
+
+	// Releasing a non-queued "sync" lock wakes a "wait"-queued job immediately via SetOnRelease.
+	relSync, err := locks.TryAcquire("ws-sync-wake", protocol.BlockingInfo{
+		BlockingKind: "sync",
+		StartedAt:    time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("TryAcquire ws-sync-wake: %v", err)
+	}
+	syncWaitReq := helperJobRequest("ws-sync-wake", "fast", "woken-by-sync-release")
+	syncWaitReq.QueuePolicy = "wait"
+	syncWaitReq.WaitMs = 0
+	syncWaitJob, err := mgr.Start(context.Background(), syncWaitReq)
+	if err != nil || syncWaitJob.Status != protocol.JobQueued || syncWaitJob.QueuePosition != 1 {
+		relSync()
+		t.Fatalf("Start syncWaitJob = %+v err=%v", syncWaitJob, err)
+	}
+	relSync()
+	syncLogs, syncContent := readLogsUntilEOF(t, mgr, syncWaitJob.JobID)
+	if syncLogs.Status != protocol.JobSucceeded || !strings.Contains(syncContent, "woken-by-sync-release") {
+		t.Fatalf("syncWaitJob = %+v content=%q, want succeeded woken-by-sync-release", syncLogs, syncContent)
+	}
+}
+
+func TestBuildQueuePoliciesFailFastQueueFullAndCancel(t *testing.T) {
+	mgr, locks, _, _ := newTestManager(t, 50, 7)
+	mgr.SetQueueConfig(1, 2, 60)
+
+	ws1Req := helperJobRequest("ws1", "sleep", "5000")
+	ws1Req.WaitMs = 20
+	ws1Job, err := mgr.Start(context.Background(), ws1Req)
+	if err != nil {
+		t.Fatalf("Start ws1: %v", err)
+	}
+	defer func() {
+		_, _ = mgr.Cancel(ws1Job.JobID)
+	}()
+
+	// Invalid queue_policy returns ErrInvalidQueuePolicy.
+	badPolicyReq := helperJobRequest("ws2", "fast")
+	badPolicyReq.QueuePolicy = "whenever"
+	if _, err := mgr.Start(context.Background(), badPolicyReq); !errors.Is(err, ErrInvalidQueuePolicy) {
+		t.Fatalf("invalid queue_policy err = %v, want ErrInvalidQueuePolicy", err)
+	}
+
+	// fail_fast on idle workspace when global slots are full returns ErrConcurrencyBusy without locking ws2.
+	ffReq := helperJobRequest("ws2", "fast")
+	ffReq.QueuePolicy = "fail_fast"
+	if _, err := mgr.Start(context.Background(), ffReq); !errors.Is(err, ErrConcurrencyBusy) {
+		t.Fatalf("fail_fast err = %v, want ErrConcurrencyBusy", err)
+	}
+	relCheck, err := locks.TryAcquire("ws2", protocol.BlockingInfo{BlockingKind: "sync", StartedAt: time.Now().UTC()})
+	if err != nil {
+		t.Fatalf("ws2 lock leaked after fail_fast rejection: %v", err)
+	}
+	relCheck()
+
+	// Default "auto" on busy ws1 still returns ErrWorkspaceBusy.
+	if _, err := mgr.Start(context.Background(), helperJobRequest("ws1", "fast")); !errors.Is(err, ErrWorkspaceBusy) {
+		t.Fatalf("auto on busy ws1 err = %v, want ErrWorkspaceBusy", err)
+	}
+
+	// Fill queue to maxQueued=2.
+	ws2Req := helperJobRequest("ws2", "fast", "ws2-ok")
+	ws2Req.WaitMs = 0
+	ws2Job, err := mgr.Start(context.Background(), ws2Req)
+	if err != nil || ws2Job.QueuePosition != 1 {
+		t.Fatalf("Start ws2 queued = %+v err=%v", ws2Job, err)
+	}
+
+	ws3Req := helperJobRequest("ws3", "fast", "ws3-ok")
+	ws3Req.WaitMs = 0
+	ws3Job, err := mgr.Start(context.Background(), ws3Req)
+	if err != nil || ws3Job.QueuePosition != 2 {
+		t.Fatalf("Start ws3 queued = %+v err=%v", ws3Job, err)
+	}
+
+	// Queue overflow returns ErrQueueFull and does not leak ws4 lock.
+	if _, err := mgr.Start(context.Background(), helperJobRequest("ws4", "fast")); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("overflow auto err = %v, want ErrQueueFull", err)
+	}
+	relWS4, err := locks.TryAcquire("ws4", protocol.BlockingInfo{BlockingKind: "sync", StartedAt: time.Now().UTC()})
+	if err != nil {
+		t.Fatalf("ws4 lock leaked after ErrQueueFull: %v", err)
+	}
+	relWS4()
+
+	// Queue overflow under "wait" policy also returns ErrQueueFull.
+	ws1WaitOverflow := helperJobRequest("ws1", "fast")
+	ws1WaitOverflow.QueuePolicy = "wait"
+	if _, err := mgr.Start(context.Background(), ws1WaitOverflow); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("overflow wait err = %v, want ErrQueueFull", err)
+	}
+
+	// Cancel queued ws2 -> JobCancelled, ws2 lock released immediately, ws3 shifts to pos 1.
+	cancelledWS2, err := mgr.Cancel(ws2Job.JobID)
+	if err != nil {
+		t.Fatalf("Cancel queued ws2: %v", err)
+	}
+	if cancelledWS2.Status != protocol.JobCancelled || cancelledWS2.QueuePosition != 0 || cancelledWS2.FinishedAt == nil {
+		t.Fatalf("cancelled ws2 = %+v", cancelledWS2)
+	}
+
+	relWS2, err := locks.TryAcquire("ws2", protocol.BlockingInfo{BlockingKind: "sync", StartedAt: time.Now().UTC()})
+	if err != nil {
+		t.Fatalf("ws2 lock not released after Cancel(queued): %v", err)
+	}
+	relWS2()
+
+	ws3After, err := mgr.Get(ws3Job.JobID)
+	if err != nil {
+		t.Fatalf("Get ws3 after ws2 cancel: %v", err)
+	}
+	if ws3After.Status != protocol.JobQueued || ws3After.QueuePosition != 1 {
+		t.Fatalf("ws3 after ws2 cancel = %+v, want queued pos=1", ws3After)
+	}
+}
+
+func TestBuildQueueWaitTimeoutAndCallerDisconnectAutoCancel(t *testing.T) {
+	mgr, locks, _, _ := newTestManager(t, 50, 7)
+	mgr.SetQueueConfig(1, 5, 1)
+	mgr.maxQueueWait = 80 * time.Millisecond
+
+	ws1Req := helperJobRequest("ws1", "sleep", "5000")
+	ws1Req.WaitMs = 20
+	ws1Job, err := mgr.Start(context.Background(), ws1Req)
+	if err != nil {
+		t.Fatalf("Start ws1: %v", err)
+	}
+	defer func() {
+		_, _ = mgr.Cancel(ws1Job.JobID)
+	}()
+
+	// (a) Short queue wait expires into JobTimedOut and releases lock.
+	ws2Req := helperJobRequest("ws2", "fast", "should-timeout")
+	ws2Req.WaitMs = 0
+	ws2Job, err := mgr.Start(context.Background(), ws2Req)
+	if err != nil || ws2Job.Status != protocol.JobQueued {
+		t.Fatalf("Start ws2 = %+v err=%v", ws2Job, err)
+	}
+
+	toLogs, err := mgr.ReadLogs(context.Background(), ws2Job.JobID, 0, 0, 0, 2000)
+	if err != nil {
+		t.Fatalf("ReadLogs timed-out queued ws2: %v", err)
+	}
+	if toLogs.Status != protocol.JobTimedOut || !toLogs.EOF || !strings.Contains(toLogs.Content, "job timed out waiting in build queue") {
+		t.Fatalf("ws2 timeout logs = %+v, want JobTimedOut + queue timeout message", toLogs)
+	}
+	relWS2, err := locks.TryAcquire("ws2", protocol.BlockingInfo{BlockingKind: "sync", StartedAt: time.Now().UTC()})
+	if err != nil {
+		t.Fatalf("ws2 lock not released after queue timeout: %v", err)
+	}
+	relWS2()
+
+	// (b) Cancelling ctx during wait_ms while STILL JobQueued auto-cancels/dequeues and releases lock.
+	mgr.maxQueueWait = 60 * time.Second
+	ctxQueued, cancelQueued := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		cancelQueued()
+	}()
+
+	ws3Req := helperJobRequest("ws3", "fast", "never-dispatched")
+	ws3Req.WaitMs = 5000
+	ws3Info, err := mgr.Start(ctxQueued, ws3Req)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start ws3 with cancelled ctx err = %v, want context.Canceled", err)
+	}
+	if ws3Info.JobID != "" && ws3Info.Status != protocol.JobCancelled {
+		t.Fatalf("ws3Info status = %q, want cancelled", ws3Info.Status)
+	}
+	if queued := mgr.QueuedJobs(); len(queued) != 0 {
+		t.Fatalf("expected QueuedJobs empty after disconnect auto-cancel, got %+v", queued)
+	}
+	relWS3, err := locks.TryAcquire("ws3", protocol.BlockingInfo{BlockingKind: "sync", StartedAt: time.Now().UTC()})
+	if err != nil {
+		t.Fatalf("ws3 lock not released after disconnect auto-cancel: %v", err)
+	}
+	relWS3()
+
+	// (c) Cancelling ctx during wait_ms AFTER transitioning to JobRunning keeps job running.
+	if _, err := mgr.Cancel(ws1Job.JobID); err != nil {
+		t.Fatalf("Cancel ws1: %v", err)
+	}
+	blockerReq := helperJobRequest("ws-blocker", "slow", "120")
+	blockerReq.WaitMs = 15
+	blockerJob, err := mgr.Start(context.Background(), blockerReq)
+	if err != nil || blockerJob.Status != protocol.JobRunning {
+		t.Fatalf("Start blocker = %+v err=%v", blockerJob, err)
+	}
+
+	ctxRunning, cancelRunning := context.WithCancel(context.Background())
+	ws4Req := helperJobRequest("ws4", "slow", "400")
+	ws4Req.WaitMs = 5000
+	type startRes struct {
+		info protocol.JobInfo
+		err  error
+	}
+	resCh := make(chan startRes, 1)
+	go func() {
+		info, serr := mgr.Start(ctxRunning, ws4Req)
+		resCh <- startRes{info: info, err: serr}
+	}()
+
+	// Wait until ws4 transitions from queued to running, then cancel caller ctx.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		foundRunning := false
+		for _, aj := range mgr.ActiveJobs() {
+			if aj.WorkspaceID == "ws4" && aj.Status == protocol.JobRunning {
+				foundRunning = true
+				break
+			}
+		}
+		if foundRunning {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancelRunning()
+
+	res := <-resCh
+	if !errors.Is(res.err, context.Canceled) {
+		t.Fatalf("Start ws4 after running err = %v, want context.Canceled", res.err)
+	}
+	if res.info.Status != protocol.JobRunning || res.info.JobID == "" {
+		t.Fatalf("ws4 info on disconnect while running = %+v, want JobRunning", res.info)
+	}
+
+	ws4Logs, ws4Content := readLogsUntilEOF(t, mgr, res.info.JobID)
+	if ws4Logs.Status != protocol.JobSucceeded || !strings.Contains(ws4Content, "slow-done") {
+		t.Fatalf("ws4 must finish running after caller disconnect, got %+v content=%q", ws4Logs, ws4Content)
+	}
+}
+
+func TestNonSlotCountedJobsBypassBuildSlots(t *testing.T) {
+	mgr, locks, _, _ := newTestManager(t, 50, 7)
+	mgr.SetQueueConfig(1, 5, 60)
+
+	// Saturate the single build slot with ws1.
+	ws1Req := helperJobRequest("ws1", "sleep", "5000")
+	ws1Req.WaitMs = 20
+	ws1Job, err := mgr.Start(context.Background(), ws1Req)
+	if err != nil || ws1Job.Status != protocol.JobRunning {
+		t.Fatalf("Start ws1 = %+v err=%v", ws1Job, err)
+	}
+
+	// Non-exclusive workspace job bypasses build slots and finishes immediately.
+	nonExclReq := helperJobRequest("ws2", "fast", "non-excl-bypass")
+	nonExclReq.Exclusive = boolPtr(false)
+	nonExclReq.WaitMs = 5000
+	nonExclInfo, err := mgr.Start(context.Background(), nonExclReq)
+	if err != nil {
+		t.Fatalf("Start non-exclusive ws2: %v", err)
+	}
+	if nonExclInfo.Status != protocol.JobSucceeded || !strings.Contains(nonExclInfo.Output, "non-excl-bypass") || nonExclInfo.QueuedAt != nil {
+		t.Fatalf("non-exclusive job = %+v, want immediate succeeded without queueing", nonExclInfo)
+	}
+
+	// StartHostJob with UsesSlot=false bypasses build slots and finishes immediately.
+	hostBypassInfo, err := mgr.StartHostJob(context.Background(), HostJobRequest{
+		LockKey:   "__host_exec__",
+		Exclusive: false,
+		UsesSlot:  false,
+		Argv:      []string{os.Args[0], "-test.run=^TestHelperProcess$", "--", "fast", "host-bypass"},
+		Env:       map[string]string{"GO_WANT_HELPER_PROCESS": "1"},
+		WaitMs:    5000,
+	})
+	if err != nil {
+		t.Fatalf("StartHostJob UsesSlot=false: %v", err)
+	}
+	if hostBypassInfo.Status != protocol.JobSucceeded || !strings.Contains(hostBypassInfo.Output, "host-bypass") || hostBypassInfo.QueuedAt != nil {
+		t.Fatalf("host bypass job = %+v, want immediate succeeded without queueing", hostBypassInfo)
+	}
+
+	// Slot-counted host job and exclusive workspace job queue behind ws1.
+	hostSlotInfo, err := mgr.StartHostJob(context.Background(), HostJobRequest{
+		LockKey:   "__host_install__",
+		Exclusive: true,
+		UsesSlot:  true,
+		Argv:      []string{os.Args[0], "-test.run=^TestHelperProcess$", "--", "fast", "host-queued"},
+		Env:       map[string]string{"GO_WANT_HELPER_PROCESS": "1"},
+		WaitMs:    0,
+	})
+	if err != nil || hostSlotInfo.Status != protocol.JobQueued || hostSlotInfo.QueuePosition != 1 {
+		t.Fatalf("StartHostJob UsesSlot=true = %+v err=%v, want queued pos=1", hostSlotInfo, err)
+	}
+
+	ws3Req := helperJobRequest("ws3", "fast", "ws3-queued")
+	ws3Req.WaitMs = 0
+	ws3Queued, err := mgr.Start(context.Background(), ws3Req)
+	if err != nil || ws3Queued.Status != protocol.JobQueued || ws3Queued.QueuePosition != 2 {
+		t.Fatalf("Start ws3 queued = %+v err=%v, want queued pos=2", ws3Queued, err)
+	}
+
+	// CancelAllActiveAndQueued cancels all 3 (1 running + 2 queued) and frees all slots and locks.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	n := mgr.CancelAllActiveAndQueued(ctx)
+	if n != 3 {
+		t.Fatalf("CancelAllActiveAndQueued = %d, want 3", n)
+	}
+	if active := mgr.ActiveJobs(); len(active) != 0 {
+		t.Fatalf("ActiveJobs after CancelAll = %+v, want empty", active)
+	}
+	if queued := mgr.QueuedJobs(); len(queued) != 0 {
+		t.Fatalf("QueuedJobs after CancelAll = %+v, want empty", queued)
+	}
+	if cs := mgr.ConcurrencyStatus(); cs.RunningSlots != 0 || cs.QueuedCount != 0 {
+		t.Fatalf("ConcurrencyStatus after CancelAll = %+v, want 0 running / 0 queued", cs)
+	}
+	for _, key := range []string{"ws1", "__host_install__", "ws3"} {
+		rel, lerr := locks.TryAcquireLock(key, protocol.BlockingInfo{BlockingKind: "sync", StartedAt: time.Now().UTC()})
+		if lerr != nil {
+			t.Fatalf("lock %q still held after CancelAllActiveAndQueued: %v", key, lerr)
+		}
+		rel()
+	}
+}

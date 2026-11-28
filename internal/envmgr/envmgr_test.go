@@ -818,12 +818,12 @@ func TestDoctorSigningIssuePriority(t *testing.T) {
 	}
 
 	cases := []struct {
-		name              string
-		summary           protocol.EnvSigningSummary
-		wantSeverity      string
-		wantMsgContains   string
-		wantManualImport  bool
-		wantNoSigningIss  bool
+		name             string
+		summary          protocol.EnvSigningSummary
+		wantSeverity     string
+		wantMsgContains  string
+		wantManualImport bool
+		wantNoSigningIss bool
 	}{
 		{
 			name: "missing build keychain",
@@ -913,4 +913,84 @@ func pathsEqual(a, b string) bool {
 		return strings.EqualFold(a, b)
 	}
 	return a == b
+}
+
+func TestEnvInstallerQueuePolicyWait(t *testing.T) {
+	stateDir := t.TempDir()
+	wsRoot := t.TempDir()
+	binDir := t.TempDir()
+	brewBin := copySelfAsBinary(t, binDir, "brew")
+
+	locks := jobs.NewLockManager()
+	envStore := jobs.NewEnvStore(nil, map[string]string{
+		helperEnvKey: "1",
+		"PATH":       os.Getenv("PATH"),
+	})
+	jobMgr := jobs.NewManager(wsRoot, stateDir, locks, envStore.Snapshot(), 60, 1800, 20, 7)
+	jobMgr.SetQueueConfig(2, 5, 60)
+	jobMgr.SetEnvStore(envStore)
+	audit := security.NewAuditLogger(stateDir)
+
+	inst := NewInstaller(config.DefaultDaemonConfig(), envStore, jobMgr, audit, func(name string) string {
+		if name == "brew" {
+			return brewBin
+		}
+		return ""
+	})
+
+	ctx := context.Background()
+	first, err := inst.Install(ctx, protocol.EnvInstallRequest{
+		Manager:  "brew",
+		Packages: []string{"sleep-pkg"},
+		WaitMs:   10,
+	})
+	if err != nil || first.Status != protocol.JobRunning {
+		t.Fatalf("first Install = %+v err=%v", first, err)
+	}
+	defer func() {
+		_, _ = jobMgr.Cancel(first.JobID)
+	}()
+
+	// Default QueuePolicy "" must still fail fast with ErrWorkspaceBusy when __host_install__ is active.
+	_, err = inst.Install(ctx, protocol.EnvInstallRequest{
+		Manager:  "brew",
+		Packages: []string{"ffmpeg"},
+		WaitMs:   50,
+	})
+	if !errors.Is(err, jobs.ErrWorkspaceBusy) {
+		t.Fatalf("default QueuePolicy concurrent Install err = %v, want jobs.ErrWorkspaceBusy", err)
+	}
+
+	// QueuePolicy "wait" queues behind active __host_install__ and runs after first finishes.
+	queued, err := inst.Install(ctx, protocol.EnvInstallRequest{
+		Manager:     "brew",
+		Packages:    []string{"cameroncooke/axe/axe"},
+		WaitMs:      0,
+		QueuePolicy: "wait",
+	})
+	if err != nil {
+		t.Fatalf("Install with QueuePolicy=wait err = %v", err)
+	}
+	if queued.Status != protocol.JobQueued || queued.QueuePosition != 1 {
+		t.Fatalf("Install with QueuePolicy=wait = %+v, want queued pos=1", queued)
+	}
+
+	var combined strings.Builder
+	var off int64
+	var logs protocol.JobLogsResponse
+	for i := 0; i < 20; i++ {
+		resp, rerr := jobMgr.ReadLogs(ctx, queued.JobID, off, 0, 0, 5000)
+		if rerr != nil {
+			t.Fatalf("ReadLogs queued install: %v", rerr)
+		}
+		combined.WriteString(resp.Content)
+		off = resp.NextOffset
+		logs = resp
+		if resp.EOF {
+			break
+		}
+	}
+	if logs.Status != protocol.JobSucceeded || !logs.EOF || !strings.Contains(combined.String(), "ARGV:install|cameroncooke/axe/axe") {
+		t.Fatalf("queued install logs = %+v content=%q, want succeeded with axe argv", logs, combined.String())
+	}
 }

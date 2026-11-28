@@ -687,3 +687,75 @@ func TestRecordingInterruptExitAndEmptyOutputRegression(t *testing.T) {
 		t.Fatalf("isExpectedInterruptExit(exit 130) = false, want true (err=%v)", err)
 	}
 }
+
+func TestRecordingLeaseKeyAndStopAllActive(t *testing.T) {
+	stateDir := t.TempDir()
+	mgr := NewManager(stateDir, newHelperEnvStore(t), nil, 120, 20, 7)
+	ctx := context.Background()
+
+	if mgr.ActiveCount() != 0 {
+		t.Fatalf("initial ActiveCount = %d, want 0", mgr.ActiveCount())
+	}
+	if key, ok := mgr.LeaseKey("rec-missing"); ok || key != "" {
+		t.Fatalf("LeaseKey missing = (%q, %v), want (\"\", false)", key, ok)
+	}
+
+	// Validate lease-aware wrapper input checks.
+	if _, err := mgr.StartSimulatorRecordingWithLease(ctx, "../bad-udid", 10, "simulator:bad"); err == nil {
+		t.Fatalf("expected invalid UDID to be rejected")
+	}
+	if _, err := mgr.StartDesktopRecordingWithLease(ctx, -1, 10, "desktop"); err == nil {
+		t.Fatalf("expected negative windowID to be rejected")
+	}
+
+	simRec, err := mgr.startCustomWithLease(ctx, "simulator", "UDID-1", 30, "simulator:UDID-1", os.Args[0], helperRecorderArgs("record"))
+	if err != nil {
+		t.Fatalf("startCustomWithLease sim failed: %v", err)
+	}
+	deskRec, err := mgr.startCustomWithLease(ctx, "desktop", "display", 30, "desktop", os.Args[0], helperRecorderArgs("record"))
+	if err != nil {
+		t.Fatalf("startCustomWithLease desktop failed: %v", err)
+	}
+	unleasedRec, err := mgr.startCustomWithLease(ctx, "simulator", "UDID-2", 30, "", os.Args[0], helperRecorderArgs("record"))
+	if err != nil {
+		t.Fatalf("startCustomWithLease unleased failed: %v", err)
+	}
+
+	if mgr.ActiveCount() != 3 {
+		t.Fatalf("ActiveCount = %d, want 3", mgr.ActiveCount())
+	}
+	if key, ok := mgr.LeaseKey(simRec.RecordingID); !ok || key != "simulator:UDID-1" {
+		t.Fatalf("LeaseKey(simRec) = (%q, %v), want (\"simulator:UDID-1\", true)", key, ok)
+	}
+	if key, ok := mgr.LeaseKey(deskRec.RecordingID); !ok || key != "desktop" {
+		t.Fatalf("LeaseKey(deskRec) = (%q, %v), want (\"desktop\", true)", key, ok)
+	}
+	if key, ok := mgr.LeaseKey(unleasedRec.RecordingID); ok || key != "" {
+		t.Fatalf("LeaseKey(unleasedRec) = (%q, %v), want (\"\", false)", key, ok)
+	}
+
+	waitForFileNonEmpty(t, mgr, simRec.RecordingID)
+	waitForFileNonEmpty(t, mgr, deskRec.RecordingID)
+	waitForFileNonEmpty(t, mgr, unleasedRec.RecordingID)
+
+	stoppedCount := mgr.StopAllActive(ctx)
+	if stoppedCount != 3 {
+		t.Fatalf("StopAllActive = %d, want 3", stoppedCount)
+	}
+	if mgr.ActiveCount() != 0 {
+		t.Fatalf("ActiveCount after StopAllActive = %d, want 0", mgr.ActiveCount())
+	}
+	for _, id := range []string{simRec.RecordingID, deskRec.RecordingID, unleasedRec.RecordingID} {
+		info, err := mgr.Get(id)
+		if err != nil || info.Status != protocol.RecordingStopped {
+			t.Fatalf("recording %s after StopAllActive = (%+v, %v), want RecordingStopped", id, info, err)
+		}
+		if _, _, err := mgr.FilePath(id); err != nil {
+			t.Fatalf("FilePath(%s) after StopAllActive failed: %v", id, err)
+		}
+	}
+
+	if again := mgr.StopAllActive(ctx); again != 0 {
+		t.Fatalf("second StopAllActive = %d, want 0", again)
+	}
+}

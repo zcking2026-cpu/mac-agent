@@ -72,6 +72,7 @@ type recordingRecord struct {
 	mu       sync.Mutex
 	info     protocol.RecordingInfo
 	filePath string
+	leaseKey string
 	pruned   bool
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -174,17 +175,27 @@ func NewManager(
 
 // StartSimulatorRecording starts an iOS Simulator MP4 recording via `xcrun simctl io <udid> recordVideo`.
 func (m *Manager) StartSimulatorRecording(ctx context.Context, udid string, maxDurationSec int) (protocol.RecordingInfo, error) {
+	return m.StartSimulatorRecordingWithLease(ctx, udid, maxDurationSec, "")
+}
+
+// StartSimulatorRecordingWithLease starts an iOS Simulator MP4 recording bound to leaseKey.
+func (m *Manager) StartSimulatorRecordingWithLease(ctx context.Context, udid string, maxDurationSec int, leaseKey string) (protocol.RecordingInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return protocol.RecordingInfo{}, err
 	}
 	if err := simulator.ValidateUDID(udid); err != nil {
 		return protocol.RecordingInfo{}, err
 	}
-	return m.StartCustom(ctx, "simulator", udid, maxDurationSec, "xcrun", simulatorRecordingArgs(udid))
+	return m.startCustomWithLease(ctx, "simulator", udid, maxDurationSec, strings.TrimSpace(leaseKey), "xcrun", simulatorRecordingArgs(udid))
 }
 
 // StartDesktopRecording starts a macOS desktop or window MP4 recording via `screencapture`.
 func (m *Manager) StartDesktopRecording(ctx context.Context, windowID int, maxDurationSec int) (protocol.RecordingInfo, error) {
+	return m.StartDesktopRecordingWithLease(ctx, windowID, maxDurationSec, "")
+}
+
+// StartDesktopRecordingWithLease starts a macOS desktop or window MP4 recording bound to leaseKey.
+func (m *Manager) StartDesktopRecordingWithLease(ctx context.Context, windowID, maxDurationSec int, leaseKey string) (protocol.RecordingInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return protocol.RecordingInfo{}, err
 	}
@@ -193,7 +204,7 @@ func (m *Manager) StartDesktopRecording(ctx context.Context, windowID int, maxDu
 	}
 	effectiveSec := clampDurationSec(maxDurationSec, m.maxDurationSec)
 	target, args := desktopRecordingArgs(windowID, effectiveSec)
-	return m.StartCustom(ctx, "desktop", target, effectiveSec, "screencapture", args)
+	return m.startCustomWithLease(ctx, "desktop", target, effectiveSec, strings.TrimSpace(leaseKey), "screencapture", args)
 }
 
 func simulatorRecordingArgs(udid string) []string {
@@ -217,6 +228,17 @@ func (m *Manager) StartCustom(
 	ctx context.Context,
 	kind, target string,
 	maxDurationSec int,
+	name string,
+	args []string,
+) (protocol.RecordingInfo, error) {
+	return m.startCustomWithLease(ctx, kind, target, maxDurationSec, "", name, args)
+}
+
+func (m *Manager) startCustomWithLease(
+	ctx context.Context,
+	kind, target string,
+	maxDurationSec int,
+	leaseKey string,
 	name string,
 	args []string,
 ) (protocol.RecordingInfo, error) {
@@ -273,6 +295,7 @@ func (m *Manager) StartCustom(
 			StartedAt:   startedAt,
 		},
 		filePath: filePath,
+		leaseKey: strings.TrimSpace(leaseKey),
 		stopCh:   make(chan struct{}),
 		done:     make(chan struct{}),
 	}
@@ -359,6 +382,79 @@ func (m *Manager) Stop(ctx context.Context, recordingID string) (protocol.Record
 	case <-ctx.Done():
 		return m.snapshotRecord(rec), ctx.Err()
 	}
+}
+
+// LeaseKey returns the hardware lease key associated with recordingID, if one was bound.
+func (m *Manager) LeaseKey(recordingID string) (string, bool) {
+	rec, err := m.lookupRecord(recordingID)
+	if err != nil {
+		return "", false
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if rec.pruned {
+		return "", false
+	}
+	return rec.leaseKey, rec.leaseKey != ""
+}
+
+// ActiveCount returns the number of currently active recordings.
+func (m *Manager) ActiveCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.activeByTarget)
+}
+
+// StopAllActive stops all currently active recordings in parallel, waiting until
+// each finishes or ctx is cancelled, and returns the number of recordings stopped.
+func (m *Manager) StopAllActive(ctx context.Context) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	m.mu.Lock()
+	active := make([]*recordingRecord, 0, len(m.activeByTarget))
+	for _, rec := range m.activeByTarget {
+		active = append(active, rec)
+	}
+	m.mu.Unlock()
+
+	if len(active) == 0 {
+		return 0
+	}
+
+	var wg sync.WaitGroup
+	var stopped atomic.Int64
+	for _, rec := range active {
+		rec.mu.Lock()
+		isActive := !rec.pruned && rec.info.Status == protocol.RecordingActive
+		var done <-chan struct{}
+		if isActive {
+			rec.requestStop()
+			done = rec.done
+		}
+		rec.mu.Unlock()
+		if !isActive {
+			continue
+		}
+
+		wg.Add(1)
+		go func(doneCh <-chan struct{}) {
+			defer wg.Done()
+			select {
+			case <-doneCh:
+				stopped.Add(1)
+			case <-ctx.Done():
+				select {
+				case <-doneCh:
+					stopped.Add(1)
+				default:
+				}
+			}
+		}(done)
+	}
+	wg.Wait()
+	return int(stopped.Load())
 }
 
 // Get returns the current metadata for recordingID.

@@ -95,8 +95,9 @@ type Manager struct {
 
 	seq atomic.Uint64
 
-	mu   sync.Mutex
-	jobs map[string]*jobRecord
+	pruneMu sync.Mutex
+	mu      sync.Mutex
+	jobs    map[string]*jobRecord
 }
 
 // NewManager creates a job Manager configured for workspace containment, environment
@@ -233,12 +234,6 @@ func (m *Manager) Start(ctx context.Context, req protocol.JobStartRequest) (prot
 	}
 
 	logPath := filepath.Join(m.jobsDir, jobID+".log")
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		release()
-		return protocol.JobInfo{}, fmt.Errorf("open job log %q: %w", logPath, err)
-	}
-
 	job := &jobRecord{
 		info: protocol.JobInfo{
 			JobID:       jobID,
@@ -248,12 +243,45 @@ func (m *Manager) Start(ctx context.Context, req protocol.JobStartRequest) (prot
 			StartedAt:   startedAt,
 		},
 		logPath:  logPath,
-		logFile:  logFile,
 		cancelCh: make(chan struct{}),
 		waitDone: make(chan struct{}),
 		done:     make(chan struct{}),
 		notifyCh: make(chan struct{}),
 	}
+
+	// Register jobID before creating the log file on disk so any concurrent pruneLogs
+	// observing <jobID>.log via os.ReadDir is guaranteed to see it as running in m.jobs.
+	m.mu.Lock()
+	m.jobs[jobID] = job
+	m.mu.Unlock()
+
+	cleanupFailedStart := func() {
+		m.mu.Lock()
+		delete(m.jobs, jobID)
+		m.mu.Unlock()
+
+		job.mu.Lock()
+		job.pruned = true
+		if job.logFile != nil {
+			_ = job.logFile.Close()
+			job.logFile = nil
+		}
+		job.broadcastLocked()
+		close(job.done)
+		job.mu.Unlock()
+
+		_ = os.Remove(logPath)
+		release()
+	}
+
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		cleanupFailedStart()
+		return protocol.JobInfo{}, fmt.Errorf("open job log %q: %w", logPath, err)
+	}
+	job.mu.Lock()
+	job.logFile = logFile
+	job.mu.Unlock()
 
 	cmd := buildCommand(req.Command, req.Argv)
 	cmd.Dir = cwd
@@ -264,15 +292,9 @@ func (m *Manager) Start(ctx context.Context, req protocol.JobStartRequest) (prot
 	cmd.Stderr = writer
 
 	if err := cmd.Start(); err != nil {
-		_ = logFile.Close()
-		_ = os.Remove(logPath)
-		release()
+		cleanupFailedStart()
 		return protocol.JobInfo{}, fmt.Errorf("start command: %w", err)
 	}
-
-	m.mu.Lock()
-	m.jobs[jobID] = job
-	m.mu.Unlock()
 
 	go m.superviseJob(job, cmd, timeoutSec, release)
 
@@ -588,6 +610,9 @@ func (m *Manager) pruneLogs(protectedJobID string) {
 	if m.retentionCount <= 0 && m.retentionDays <= 0 {
 		return
 	}
+	m.pruneMu.Lock()
+	defer m.pruneMu.Unlock()
+
 	entries, err := os.ReadDir(m.jobsDir)
 	if err != nil {
 		return

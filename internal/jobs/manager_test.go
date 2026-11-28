@@ -635,3 +635,130 @@ func TestJobRetentionPrunesOldLogs(t *testing.T) {
 	}
 	_ = runtime.GOOS
 }
+
+func TestJobRetentionDoesNotPruneConcurrentlyStartingOrRunningJob(t *testing.T) {
+	mgr, _, _, stateDir := newTestManager(t, 1, 7)
+	jobsDir := filepath.Join(stateDir, "jobs")
+
+	// Start a slow job whose log must survive while retentionCount=1 prunes completed jobs.
+	slowReq := helperJobRequest("ws-slow-keep", "slow", "300")
+	slowReq.WaitMs = 15
+	slowInfo, err := mgr.Start(context.Background(), slowReq)
+	if err != nil {
+		t.Fatalf("Start slow job: %v", err)
+	}
+	if slowInfo.Status != protocol.JobRunning {
+		t.Fatalf("slow Status = %q, want running", slowInfo.Status)
+	}
+
+	// Hammer pruneLogs concurrently while starting and completing jobs with retentionCount=1.
+	stopPruner := make(chan struct{})
+	var prunerWG sync.WaitGroup
+	prunerWG.Add(1)
+	go func() {
+		defer prunerWG.Done()
+		for {
+			select {
+			case <-stopPruner:
+				return
+			default:
+				mgr.pruneLogs("")
+			}
+		}
+	}()
+
+	for i := 0; i < 8; i++ {
+		req := helperJobRequest(fmt.Sprintf("ws-fast-%d", i), "fast", fmt.Sprintf("keep-ok-%d", i))
+		req.WaitMs = 5000
+		info, serr := mgr.Start(context.Background(), req)
+		if serr != nil {
+			close(stopPruner)
+			prunerWG.Wait()
+			t.Fatalf("Start fast job %d: %v", i, serr)
+		}
+		if info.Status != protocol.JobSucceeded {
+			close(stopPruner)
+			prunerWG.Wait()
+			t.Fatalf("fast job %d status = %q", i, info.Status)
+		}
+		wantOut := fmt.Sprintf("keep-ok-%d", i)
+		if !strings.Contains(info.Output, wantOut) {
+			close(stopPruner)
+			prunerWG.Wait()
+			t.Fatalf("fast job %d output %q missing %q (log may have been pruned prematurely)", i, info.Output, wantOut)
+		}
+	}
+
+	close(stopPruner)
+	prunerWG.Wait()
+
+	// Verify the concurrently running slow job kept its log intact and finishes cleanly.
+	var combined strings.Builder
+	var off int64
+	var finalSlow protocol.JobLogsResponse
+	for i := 0; i < 10; i++ {
+		resp, rerr := mgr.ReadLogs(context.Background(), slowInfo.JobID, off, 0, 0, 5000)
+		if rerr != nil {
+			t.Fatalf("ReadLogs slow job: %v", rerr)
+		}
+		combined.WriteString(resp.Content)
+		off = resp.NextOffset
+		finalSlow = resp
+		if resp.EOF {
+			break
+		}
+	}
+	if finalSlow.Status != protocol.JobSucceeded || !finalSlow.EOF {
+		t.Fatalf("slow final = %+v, want succeeded + EOF", finalSlow)
+	}
+	if !strings.Contains(combined.String(), "slow-done") {
+		t.Fatalf("slow log %q missing slow-done", combined.String())
+	}
+
+	// Only 1 completed job log should be retained after all jobs finish (retentionCount=1).
+	entries, err := os.ReadDir(jobsDir)
+	if err != nil {
+		t.Fatalf("ReadDir %s: %v", jobsDir, err)
+	}
+	var logCount int
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".log") {
+			logCount++
+		}
+	}
+	if logCount != 1 {
+		t.Fatalf("expected 1 retained log file with retentionCount=1, got %d", logCount)
+	}
+
+	// Verify failed cmd.Start cleans up registered job, log file, and workspace lock.
+	badReq := protocol.JobStartRequest{
+		WorkspaceID: "ws-bad-start",
+		Argv:        []string{"nonexistent-mac-agent-binary-xyz-12345"},
+		WaitMs:      1000,
+	}
+	if _, err := mgr.Start(context.Background(), badReq); err == nil {
+		t.Fatalf("expected missing binary Start to fail")
+	}
+	if active := mgr.ActiveJobs(); len(active) != 0 {
+		t.Fatalf("expected 0 active jobs after failed Start, got %+v", active)
+	}
+	entriesAfterBad, err := os.ReadDir(jobsDir)
+	if err != nil {
+		t.Fatalf("ReadDir after failed Start: %v", err)
+	}
+	var badCheckCount int
+	for _, e := range entriesAfterBad {
+		if strings.HasSuffix(e.Name(), ".log") {
+			badCheckCount++
+		}
+	}
+	if badCheckCount != 1 {
+		t.Fatalf("expected no orphan log left by failed Start (want 1, got %d)", badCheckCount)
+	}
+	recoverReq := helperJobRequest("ws-bad-start", "fast", "recovered")
+	recoverReq.WaitMs = 3000
+	recoverInfo, err := mgr.Start(context.Background(), recoverReq)
+	if err != nil || recoverInfo.Status != protocol.JobSucceeded {
+		t.Fatalf("expected workspace lock released after failed Start, got info=%+v err=%v", recoverInfo, err)
+	}
+}

@@ -30,6 +30,8 @@ import (
 	"github.com/mac-agent/mac-agent/internal/syncer"
 )
 
+var installLaunchAgentFn = daemon.InstallLaunchAgent
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
@@ -124,11 +126,32 @@ func cmdInit(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	resolvedCfgPath := expandUserHome(*cfgPath)
+	resolvedCfgPath, err := resolveAbsCLIPath(*cfgPath)
+	if err != nil {
+		return err
+	}
+	if resolvedCfgPath == "" {
+		return errors.New("config path (--config) must not be empty")
+	}
 	if !*force {
 		if _, statErr := os.Stat(resolvedCfgPath); statErr == nil {
 			return fmt.Errorf("config already exists at %q (pass --force to overwrite)", resolvedCfgPath)
 		}
+	}
+
+	resolvedWSRoot, err := resolveAbsCLIPath(*wsRoot)
+	if err != nil {
+		return err
+	}
+	if resolvedWSRoot == "" {
+		return errors.New("workspace root (--workspace-root) must not be empty")
+	}
+	resolvedStateDir, err := resolveAbsCLIPath(*stateDir)
+	if err != nil {
+		return err
+	}
+	if resolvedStateDir == "" {
+		return errors.New("state dir (--state-dir) must not be empty")
 	}
 
 	token, err := security.GenerateToken()
@@ -142,13 +165,12 @@ func cmdInit(args []string, stdout, stderr io.Writer) error {
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = defaults.ListenAddr
 	}
-	cfg.WorkspaceRoot = expandUserHome(*wsRoot)
-	cfg.StateDir = expandUserHome(*stateDir)
+	cfg.WorkspaceRoot = resolvedWSRoot
+	cfg.StateDir = resolvedStateDir
 	cfg.TLS.Enabled = *enableTLS
-	if cfgDir := filepath.Dir(resolvedCfgPath); cfgDir != "" && cfgDir != "." {
-		cfg.TLS.CertPath = filepath.Join(cfgDir, "cert.pem")
-		cfg.TLS.KeyPath = filepath.Join(cfgDir, "key.pem")
-	}
+	cfgDir := filepath.Dir(resolvedCfgPath)
+	cfg.TLS.CertPath = filepath.Join(cfgDir, "cert.pem")
+	cfg.TLS.KeyPath = filepath.Join(cfgDir, "key.pem")
 	if strings.TrimSpace(*extraHosts) != "" {
 		for _, h := range strings.Split(*extraHosts, ",") {
 			if h = strings.TrimSpace(h); h != "" {
@@ -333,18 +355,42 @@ func cmdInstallService(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	resolvedCfgPath := expandUserHome(*cfgPath)
+	resolvedCfgPath, err := resolveAbsCLIPath(*cfgPath)
+	if err != nil {
+		return err
+	}
+	if resolvedCfgPath == "" {
+		return errors.New("config path (--config) must not be empty")
+	}
+	resolvedBinPath, err := resolveAbsCLIPath(*binPath)
+	if err != nil {
+		return err
+	}
+	if resolvedBinPath == "" {
+		return errors.New("binary path (--bin) must not be empty")
+	}
+
 	cfg, err := config.LoadDaemonConfig(resolvedCfgPath)
 	if err != nil {
 		return fmt.Errorf("load config %q (run `mac-agentd init` first): %w", resolvedCfgPath, err)
 	}
 
-	resolvedLogDir := expandUserHome(*logDir)
+	resolvedLogDir, err := resolveAbsCLIPath(*logDir)
+	if err != nil {
+		return err
+	}
 	if resolvedLogDir == "" {
-		resolvedLogDir = filepath.Join(cfg.StateDir, "logs")
+		resolvedStateDir, err := resolveAbsCLIPath(cfg.StateDir)
+		if err != nil {
+			return err
+		}
+		if resolvedStateDir == "" {
+			return errors.New("state dir in config must not be empty when --log-dir is omitted")
+		}
+		resolvedLogDir = filepath.Join(resolvedStateDir, "logs")
 	}
 
-	plistPath, err := daemon.InstallLaunchAgent(*binPath, resolvedCfgPath, resolvedLogDir)
+	plistPath, err := installLaunchAgentFn(resolvedBinPath, resolvedCfgPath, resolvedLogDir)
 	if err != nil {
 		return err
 	}
@@ -586,6 +632,18 @@ func checkDirWritable(dir string) error {
 	_ = tmp.Close()
 	_ = os.Remove(name)
 	return nil
+}
+
+func resolveAbsCLIPath(raw string) (string, error) {
+	p := expandUserHome(raw)
+	if p == "" {
+		return "", nil
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("resolve absolute path %q: %w", raw, err)
+	}
+	return abs, nil
 }
 
 func expandUserHome(p string) string {

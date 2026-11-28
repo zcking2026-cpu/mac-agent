@@ -122,13 +122,15 @@ else {
 
 # 3. Install Antigravity plugin bundle to %USERPROFILE%\.gemini\config\plugins\mac-agent\
 # Never read or modify ~/.gemini/config/config.json; Antigravity auto-discovers plugins here.
+# Copy files in-place without deleting $pluginDest itself because a running mac-agent-mcp.exe
+# spawned by Antigravity holds the directory handle open as its CWD on Windows.
 $pluginsRoot = Join-Path $env:USERPROFILE '.gemini\config\plugins'
 New-Item -ItemType Directory -Force -Path $pluginsRoot | Out-Null
 $pluginDest = Join-Path $pluginsRoot 'mac-agent'
-if (Test-Path -LiteralPath $pluginDest) {
-    Remove-Item -LiteralPath $pluginDest -Recurse -Force
+New-Item -ItemType Directory -Force -Path $pluginDest | Out-Null
+Get-ChildItem -LiteralPath $pluginSrc -Force | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination $pluginDest -Recurse -Force
 }
-Copy-Item -LiteralPath $pluginSrc -Destination $pluginDest -Recurse -Force
 
 $mcpConfigPath = Join-Path $pluginDest 'mcp_config.json'
 $mcpTemplate = [System.IO.File]::ReadAllText($mcpConfigPath, $utf8NoBom)

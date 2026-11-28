@@ -682,6 +682,9 @@ func TestV3LeaseEndpointsAndEnforcement(t *testing.T) {
 	if err := json.Unmarshal(recSim2.Body.Bytes(), &simLease2); err != nil || simLease2.Target != "SIM-22222222-2222-2222-2222-222222222222" {
 		t.Fatalf("expected SIM-2, got err=%v lease=%+v", err, simLease2)
 	}
+	if simLease2.Simulator == nil || simLease2.Simulator.State != "Booted" {
+		t.Fatalf("expected post-boot Simulator.State=Booted, got %+v", simLease2.Simulator)
+	}
 
 	recPoolExhausted := h.doJSON(t, http.MethodPost, "/v1/leases", protocol.LeaseAcquireRequest{
 		Resource: "simulator",
@@ -1008,6 +1011,16 @@ func TestV3DaemonUpgradeSafeSwapPipeline(t *testing.T) {
 	if renamedFrom != targetExe+".prev" || renamedTo != targetExe || len(execTargets) != 2 {
 		t.Fatalf("unexpected rollback calls: from=%q to=%q execs=%v", renamedFrom, renamedTo, execTargets)
 	}
+	rbFailErr := execOrRollbackWith(
+		targetExe,
+		[]string{"mac-agentd", "serve"},
+		nil,
+		func(string, []string, []string) error { return errors.New("exec boom") },
+		func(string, string) error { return errors.New("rename denied") },
+	)
+	if rbFailErr == nil || !strings.Contains(rbFailErr.Error(), "exec boom") || !strings.Contains(rbFailErr.Error(), "rename denied") {
+		t.Fatalf("expected execOrRollbackWith to include both exec and rename errors, got: %v", rbFailErr)
+	}
 
 	// 3. Verify force=true bypasses daemon_busy, plus parseVersionBanner & defaultCheckMachO helpers.
 	forceDir := t.TempDir()
@@ -1044,5 +1057,32 @@ func TestV3DaemonUpgradeSafeSwapPipeline(t *testing.T) {
 	_ = os.WriteFile(shortFile, []byte{0xcf, 0xfa}, 0o644)
 	if err := defaultCheckMachO("darwin", shortFile); err == nil {
 		t.Fatalf("expected defaultCheckMachO to reject <4 byte file")
+	}
+}
+
+func TestV3UnleasedBootedSimulatorRecordingStop(t *testing.T) {
+	h := newV3TestHarness(t, nil, nil)
+
+	recStart := h.doJSON(t, http.MethodPost, "/v1/simulators/booted/record/start", protocol.RecordingStartRequest{MaxDurationSec: 30})
+	if recStart.Code != http.StatusOK {
+		t.Fatalf("unleased /simulators/booted/record/start = %d, want 200 (body=%s)", recStart.Code, recStart.Body.String())
+	}
+	var recInfo protocol.RecordingInfo
+	if err := json.Unmarshal(recStart.Body.Bytes(), &recInfo); err != nil {
+		t.Fatalf("decode RecordingInfo: %v", err)
+	}
+	if recInfo.Target != "booted" {
+		t.Fatalf("recInfo.Target = %q, want booted", recInfo.Target)
+	}
+
+	waitForRecordingBytes(t, h.v2TestHarness, recInfo.RecordingID)
+
+	recStop := h.doJSON(t, http.MethodPost, "/v1/recordings/"+recInfo.RecordingID+"/stop", nil)
+	if recStop.Code != http.StatusOK {
+		t.Fatalf("unleased POST /recordings/%s/stop = %d, want 200 (body=%s)", recInfo.RecordingID, recStop.Code, recStop.Body.String())
+	}
+	var stopped protocol.RecordingInfo
+	if err := json.Unmarshal(recStop.Body.Bytes(), &stopped); err != nil || stopped.Status != protocol.RecordingStopped {
+		t.Fatalf("unexpected stopped RecordingInfo: err=%v info=%+v", err, stopped)
 	}
 }

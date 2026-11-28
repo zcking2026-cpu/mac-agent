@@ -92,6 +92,9 @@ func (s *server) handleLeaseAcquire(w http.ResponseWriter, r *http.Request) {
 				writeAPIError(w, http.StatusInternalServerError, "simulator_error", bootErr.Error(), nil)
 				return
 			}
+			if info.Simulator != nil {
+				info.Simulator.State = "Booted"
+			}
 		}
 		s.auditLeaseAcquire(info, req.Force)
 		writeJSON(w, http.StatusOK, info)

@@ -560,13 +560,14 @@ func execOrRollbackWith(
 		return nil
 	}
 	prevPath := targetExe + ".prev"
-	if renameErr := renameFn(prevPath, targetExe); renameErr == nil {
+	renameErr := renameFn(prevPath, targetExe)
+	if renameErr == nil {
 		if retryErr := execFn(targetExe, args, env); retryErr != nil {
 			return fmt.Errorf("exec upgraded binary failed (%w) and rollback exec failed (%v)", err, retryErr)
 		}
 		return nil
 	}
-	return fmt.Errorf("exec upgraded binary %q: %w", targetExe, err)
+	return fmt.Errorf("exec upgraded binary %q: %w (rollback rename %q -> %q failed: %v)", targetExe, err, prevPath, targetExe, renameErr)
 }
 
 func truncateSnippet(s string, maxLen int) string {

@@ -325,7 +325,11 @@ func (s *server) handleSimRecordStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	info, err := s.v2.Recordings.StartSimulatorRecordingWithLease(r.Context(), udid, req.MaxDurationSec, "simulator:"+udid)
+	leaseKey := ""
+	if !strings.EqualFold(udid, "booted") {
+		leaseKey = "simulator:" + udid
+	}
+	info, err := s.v2.Recordings.StartSimulatorRecordingWithLease(r.Context(), udid, req.MaxDurationSec, leaseKey)
 	if err != nil {
 		writeRecordingStartError(w, err)
 		return

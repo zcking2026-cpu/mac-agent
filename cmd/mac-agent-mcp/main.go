@@ -77,8 +77,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "mac-agent-mcp - Windows Stdio MCP bridge for mac-agentd")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  mac-agent-mcp [serve]        [--config path/to/client.json]")
-	fmt.Fprintln(w, "  mac-agent-mcp check          [--config path/to/client.json]")
+	fmt.Fprintln(w, "  mac-agent-mcp [serve]        [--config path/to/client.json] [--no-auth]")
+	fmt.Fprintln(w, "  mac-agent-mcp check          [--config path/to/client.json] [--no-auth]")
 	fmt.Fprintln(w, "  mac-agent-mcp print-config   --client antigravity|claude|cursor|codex|generic [--bin path]")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Subcommands:")
@@ -91,6 +91,7 @@ func loadAndValidateClientConfig(args []string, subcmd string, stderr io.Writer)
 	fs := flag.NewFlagSet(subcmd, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "", "path to client.json (defaults to MAC_AGENT_CONFIG or ~/.config/mac-agent/client.json)")
+	noAuth := fs.Bool("no-auth", false, "connect without a Bearer token (requires daemon allow_no_auth=true)")
 	if err := fs.Parse(args); err != nil {
 		return config.ClientConfig{}, err
 	}
@@ -99,11 +100,14 @@ func loadAndValidateClientConfig(args []string, subcmd string, stderr io.Writer)
 	if err != nil {
 		return config.ClientConfig{}, err
 	}
+	if *noAuth {
+		cfg.NoAuth = true
+	}
 	if strings.TrimSpace(cfg.URL) == "" {
 		return config.ClientConfig{}, errors.New("client url is empty (set url in client.json or MAC_AGENT_URL)")
 	}
-	if strings.TrimSpace(cfg.Token) == "" {
-		return config.ClientConfig{}, errors.New("client token is empty (set token in client.json or MAC_AGENT_TOKEN)")
+	if !cfg.NoAuth && strings.TrimSpace(cfg.Token) == "" {
+		return config.ClientConfig{}, errors.New("client token is empty (set token in client.json / MAC_AGENT_TOKEN, or set no_auth=true / MAC_AGENT_NO_AUTH=1 / --no-auth)")
 	}
 	return cfg, nil
 }
@@ -121,6 +125,9 @@ func cmdServe(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if cfg.NoAuth {
+		fmt.Fprintln(stderr, "[mac-agent-mcp] WARNING: authentication disabled (no_auth=true); only use on a trusted LAN or loopback tunnel")
+	}
 	fmt.Fprintf(stderr, "[mac-agent-mcp] serving Stdio MCP v%s targeting %s\n", Version, cfg.URL)
 	err = srv.Serve(ctx, stdin, stdout)
 	if errors.Is(err, context.Canceled) {
@@ -164,7 +171,11 @@ func cmdCheck(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, "mac-agent-mcp check (v%s)\n", Version)
 	fmt.Fprintf(stdout, "  URL:            %s\n", cfg.URL)
 	fmt.Fprintf(stdout, "  TLS Pin:        %s\n", tlsStatus)
-	fmt.Fprintf(stdout, "  Auth & Health:  OK (mac-agentd v%s)\n", valueOrNA(health.Version))
+	if cfg.NoAuth {
+		fmt.Fprintf(stdout, "  Auth & Health:  OK (auth disabled via no_auth=true; mac-agentd v%s)\n", valueOrNA(health.Version))
+	} else {
+		fmt.Fprintf(stdout, "  Auth & Health:  OK (mac-agentd v%s)\n", valueOrNA(health.Version))
+	}
 	fmt.Fprintf(stdout, "  Mac Host:       %s (%s/%s)\n", valueOrNA(info.Hostname), info.OS, info.Arch)
 	fmt.Fprintf(stdout, "  Workspace Root: %s\n", valueOrNA(info.WorkspaceRoot))
 	fmt.Fprintf(stdout, "  Disk Free:      %.2f GiB\n", float64(info.DiskFreeBytes)/(1024*1024*1024))

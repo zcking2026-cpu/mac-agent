@@ -226,3 +226,78 @@ func TestDaemonConfigV2DefaultsAndExplicitFalse(t *testing.T) {
 		t.Fatalf("unexpected recording retention overrides: count=%d days=%d", loaded.RecordingRetentionCount, loaded.RecordingRetentionDays)
 	}
 }
+
+func TestNoAuthConfigAndEnvOverrides(t *testing.T) {
+	def := DefaultDaemonConfig()
+	if def.AllowNoAuth {
+		t.Fatalf("DefaultDaemonConfig().AllowNoAuth = true, want false (fail-closed default)")
+	}
+
+	tmpDir := t.TempDir()
+	daemonPath := filepath.Join(tmpDir, "daemon-noauth.json")
+	wantDaemon := def
+	wantDaemon.Token = ""
+	wantDaemon.AllowNoAuth = true
+	if err := SaveDaemonConfig(daemonPath, wantDaemon); err != nil {
+		t.Fatalf("SaveDaemonConfig failed: %v", err)
+	}
+	gotDaemon, err := LoadDaemonConfig(daemonPath)
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig failed: %v", err)
+	}
+	if !gotDaemon.AllowNoAuth || gotDaemon.Token != "" {
+		t.Fatalf("loaded daemon no-auth config = (allow_no_auth=%v, token=%q), want (true, \"\")", gotDaemon.AllowNoAuth, gotDaemon.Token)
+	}
+
+	clientPath := filepath.Join(tmpDir, "client-noauth.json")
+	if err := SaveClientConfig(clientPath, ClientConfig{
+		URL:    "http://192.168.1.50:7820",
+		NoAuth: true,
+	}); err != nil {
+		t.Fatalf("SaveClientConfig failed: %v", err)
+	}
+
+	t.Setenv("MAC_AGENT_URL", "")
+	t.Setenv("MAC_AGENT_TOKEN", "")
+	t.Setenv("MAC_AGENT_TLS_FINGERPRINT", "")
+	t.Setenv("MAC_AGENT_NO_AUTH", "")
+	t.Setenv("MAC_AGENT_CONFIG", "")
+
+	gotClient, err := LoadClientConfig(clientPath)
+	if err != nil {
+		t.Fatalf("LoadClientConfig(no_auth) failed: %v", err)
+	}
+	if !gotClient.NoAuth || gotClient.Token != "" || gotClient.URL != "http://192.168.1.50:7820" {
+		t.Fatalf("gotClient = %+v, want NoAuth=true Token=\"\" URL=http://192.168.1.50:7820", gotClient)
+	}
+
+	// MAC_AGENT_NO_AUTH=false overrides no_auth=true in client.json.
+	t.Setenv("MAC_AGENT_NO_AUTH", "false")
+	gotFalse, err := LoadClientConfig(clientPath)
+	if err != nil {
+		t.Fatalf("LoadClientConfig(MAC_AGENT_NO_AUTH=false) failed: %v", err)
+	}
+	if gotFalse.NoAuth {
+		t.Fatalf("expected MAC_AGENT_NO_AUTH=false to override file no_auth=true")
+	}
+
+	// Invalid MAC_AGENT_NO_AUTH returns an error.
+	t.Setenv("MAC_AGENT_NO_AUTH", "maybe")
+	if _, err := LoadClientConfig(clientPath); err == nil {
+		t.Fatalf("expected invalid MAC_AGENT_NO_AUTH value to fail")
+	}
+
+	// Env-only fallback works with MAC_AGENT_URL + MAC_AGENT_NO_AUTH=1 and no client.json.
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("MAC_AGENT_URL", "http://mac-mini.local:7820")
+	t.Setenv("MAC_AGENT_TOKEN", "")
+	t.Setenv("MAC_AGENT_NO_AUTH", "1")
+	envOnly, err := LoadClientConfig("")
+	if err != nil {
+		t.Fatalf("LoadClientConfig env-only no-auth failed: %v", err)
+	}
+	if envOnly.URL != "http://mac-mini.local:7820" || !envOnly.NoAuth || envOnly.Token != "" {
+		t.Fatalf("envOnly = %+v, want URL+NoAuth=true", envOnly)
+	}
+}

@@ -865,3 +865,49 @@ func TestInstallLaunchAgentUpgradeSequence(t *testing.T) {
 		}
 	}
 }
+
+func TestNoAuthOptInAndFailClosedDefault(t *testing.T) {
+	// 1. Fail-closed default: AllowNoAuth=false with empty Token still rejects with 401.
+	hClosed := newTestHarness(t, 0)
+	closedCfg := hClosed.cfg
+	closedCfg.Token = ""
+	closedCfg.AllowNoAuth = false
+	closedHandler := NewServer(closedCfg, hClosed.store, hClosed.jobMgr, hClosed.locks, hClosed.sim, hClosed.sys)
+
+	for _, path := range []string{"/v1/health", "/v1/info", "/v1/simulators"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		closedHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("fail-closed GET %s status = %d, want 401", path, rec.Code)
+		}
+	}
+
+	// 2. Explicit opt-in: AllowNoAuth=true with empty Token allows unauthenticated requests.
+	noAuthCfg := hClosed.cfg
+	noAuthCfg.Token = ""
+	noAuthCfg.AllowNoAuth = true
+	noAuthHandler := NewServer(noAuthCfg, hClosed.store, hClosed.jobMgr, hClosed.locks, hClosed.sim, hClosed.sys)
+
+	for _, path := range []string{"/v1/health", "/v1/info", "/v1/simulators"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		noAuthHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("allow_no_auth GET %s status = %d, want 200 (body=%s)", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Explicit opt-in also bypasses auth even if a legacy token remains in config.
+	legacyCfg := hClosed.cfg
+	legacyCfg.Token = testToken
+	legacyCfg.AllowNoAuth = true
+	legacyHandler := NewServer(legacyCfg, hClosed.store, hClosed.jobMgr, hClosed.locks, hClosed.sim, hClosed.sys)
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+	rec := httptest.NewRecorder()
+	legacyHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("allow_no_auth (with leftover token) GET /v1/health status = %d, want 200", rec.Code)
+	}
+}

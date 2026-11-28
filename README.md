@@ -69,9 +69,11 @@ Copy the matching `mac-agentd-darwin-*` binary and `scripts/install-mac.sh` to t
 
 ```bash
 chmod +x install-mac.sh
-./install-mac.sh                # HTTP on 0.0.0.0:7820
+./install-mac.sh                # HTTP on 0.0.0.0:7820 with Bearer token auth (default)
 # Enable self-signed TLS (recommended):
 ./install-mac.sh --tls
+# Optional: disable TLS & Bearer token auth (WARNING: trusted private LAN or 127.0.0.1 SSH tunnel only):
+./install-mac.sh --no-auth
 # Optional custom listen address, TLS SANs, or codesign identity (recommended for TCC stability):
 ./install-mac.sh --tls --listen 0.0.0.0:7820 --sign-identity "Apple Development: Your Name (TEAMID)"
 ```
@@ -131,11 +133,14 @@ Run on Windows using the URL, token, and optional TLS fingerprint printed by `ma
   -MacUrl "https://192.168.1.50:7820" `
   -Token "<64-hex-token>" `
   -TlsFingerprint "<sha256-fingerprint>"
+# No-TLS + No-Token mode (matching `./install-mac.sh --no-auth` on a trusted LAN / loopback tunnel):
+# .\scripts\install-windows.ps1 -MacUrl "http://192.168.1.50:7820" -NoAuth
 # Or with ExecutionPolicy Bypass:
 # powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -MacUrl "..." -Token "..."
 ```
 
 Optional flags:
+- `-NoAuth` — configure `client.json` with `"no_auth": true` (no Bearer token; requires `mac-agentd` started with `--no-auth` / `"allow_no_auth": true`).
 - `-AllowedOutputDirs @("$env:USERPROFILE\Downloads")` — permit `mac_artifacts`, `mac_sim_screenshot`, `mac_sim_record(action="pull")`, `mac_desktop_capture`, and `mac_device(action="screenshot")` to write outside the active project workspace into these directories.
 - `-Force` — overwrite an existing `%USERPROFILE%\.config\mac-agent\client.json` (otherwise preserved).
 
@@ -143,7 +148,7 @@ This installs `%USERPROFILE%\.local\bin\mac-agent-mcp.exe`, installs the plugin 
 
 #### Option B: Print Config for Antigravity, Claude Code, Cursor, Codex, or Generic MCP
 
-Ensure `%USERPROFILE%\.config\mac-agent\client.json` is configured (or set `MAC_AGENT_URL` / `MAC_AGENT_TOKEN` / `MAC_AGENT_TLS_FINGERPRINT`), verify connectivity with `mac-agent-mcp.exe check`, and print a ready-to-paste client configuration:
+Ensure `%USERPROFILE%\.config\mac-agent\client.json` is configured (or set `MAC_AGENT_URL` / `MAC_AGENT_TOKEN` / `MAC_AGENT_NO_AUTH` / `MAC_AGENT_TLS_FINGERPRINT`), verify connectivity with `mac-agent-mcp.exe check`, and print a ready-to-paste client configuration:
 
 ```powershell
 # Antigravity (~/.gemini/antigravity/mcp_config.json or plugin mcp_config.json):
@@ -193,7 +198,8 @@ Because deletions are **origin-tracked** (`delete_stale: true`), Mac-generated f
 
 ## Security, Policy Controls & Path Containment
 
-- **Authentication**: Every `/v1/*` endpoint requires `Authorization: Bearer <256-bit-token>` checked via constant-time comparison (`crypto/subtle`). Config files are written with mode `0600`.
+- **Authentication**: By default (fail-closed), every `/v1/*` endpoint requires `Authorization: Bearer <256-bit-token>` checked via constant-time comparison (`crypto/subtle`). Config files are written with mode `0600`.
+- **Optional No-Auth Mode**: For isolated trusted LANs or loopback SSH tunnels (`--listen 127.0.0.1:7820`), Bearer auth can be explicitly opted out on the Mac (`./install-mac.sh --no-auth`, `mac-agentd init --no-auth`, `mac-agentd serve --no-auth`, or `"allow_no_auth": true` in `daemon.json`) and Windows (`-NoAuth` in `install-windows.ps1`, `"no_auth": true` in `client.json`, `MAC_AGENT_NO_AUTH=1`, or `--no-auth` on `mac-agent-mcp`). Because `mac-agentd` can execute commands and control GUI apps, avoid binding `0.0.0.0` with `--no-auth` on shared or untrusted networks.
 - **Optional TLS Pinning**: `mac-agentd init --tls` generates an ECDSA P-256 certificate with LAN/hostname SANs; `mac-agent-mcp` verifies the exact leaf SHA-256 `tls_fingerprint` in constant time.
 - **No Sudo / Policy Controls (`daemon.json`)**:
   - `block_sudo` (default `true`): blocks `sudo`, `su`, `doas`, and `with administrator privileges` across `mac_exec` and `mac_host_exec` with HTTP `403 sudo_blocked`.

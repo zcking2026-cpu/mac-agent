@@ -560,3 +560,41 @@ func TestClientRejectsRelativeWorkspacePath(t *testing.T) {
 		}
 	}
 }
+
+func TestClientNoAuthOmitsAuthorizationHeader(t *testing.T) {
+	var seenAuth string
+	base := t.TempDir()
+	dcfg := config.DaemonConfig{
+		ListenAddr:        "127.0.0.1:0",
+		AllowNoAuth:       true,
+		WorkspaceRoot:     filepath.Join(base, "workspaces"),
+		StateDir:          filepath.Join(base, "state"),
+		MaxArtifactBytes:  10 << 20,
+		DefaultTimeoutSec: 30,
+		MaxTimeoutSec:     60,
+	}
+	inner := daemon.NewServer(dcfg, nil, nil, nil, nil, &mockSysInfo{})
+	spyHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		inner.ServeHTTP(w, r)
+	})
+
+	cli := NewWithHTTPClient(config.ClientConfig{
+		URL:    "http://mac-mini.local:7820",
+		Token:  "should-not-be-sent",
+		NoAuth: true,
+	}, &http.Client{
+		Transport: &handlerRoundTripper{handler: spyHandler},
+	})
+
+	health, err := cli.Health(context.Background())
+	if err != nil {
+		t.Fatalf("Health() with NoAuth=true failed: %v", err)
+	}
+	if !health.OK {
+		t.Fatalf("Health().OK = false, want true")
+	}
+	if seenAuth != "" {
+		t.Fatalf("Authorization header = %q, want empty when NoAuth=true", seenAuth)
+	}
+}

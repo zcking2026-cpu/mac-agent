@@ -402,3 +402,89 @@ func TestBuildDaemonHandlerWiring(t *testing.T) {
 	}
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestCLIInitNoAuthDoctorAndServeValidation(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "cfg", "daemon.json")
+	wsRoot := filepath.Join(tmp, "ws")
+	stateDir := filepath.Join(tmp, "state")
+
+	// 1. `mac-agentd init --no-auth` disables auth cleanly and prints no_auth client snippet.
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"init",
+		"--config", cfgPath,
+		"--listen", "127.0.0.1:7822",
+		"--workspace-root", wsRoot,
+		"--state-dir", stateDir,
+		"--no-auth",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("init --no-auth exit = %d, want 0 (stderr=%s)", code, stderr.String())
+	}
+
+	cfg, err := config.LoadDaemonConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig: %v", err)
+	}
+	if !cfg.AllowNoAuth || cfg.Token != "" || cfg.TLS.Enabled {
+		t.Fatalf("unexpected --no-auth config: %+v", cfg)
+	}
+	outStr := stdout.String()
+	for _, want := range []string{`"no_auth": true`, "http://127.0.0.1:7822", "WARNING"} {
+		if !strings.Contains(outStr, want) {
+			t.Fatalf("init --no-auth stdout missing %q:\n%s", want, outStr)
+		}
+	}
+
+	// 2. `mac-agentd doctor` succeeds and notes allow_no_auth=true clearly.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"doctor", "--config", cfgPath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("doctor exit = %d, want 0 (stderr=%s)", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "allow_no_auth=true") {
+		t.Fatalf("doctor output missing allow_no_auth=true warning:\n%s", stdout.String())
+	}
+
+	// 3. Fail-closed: `mac-agentd serve` rejects empty token when allow_no_auth is false.
+	emptyTokPath := filepath.Join(tmp, "empty-token.json")
+	emptyCfg := config.DefaultDaemonConfig()
+	emptyCfg.WorkspaceRoot = wsRoot
+	emptyCfg.StateDir = stateDir
+	emptyCfg.Token = ""
+	emptyCfg.AllowNoAuth = false
+	if err := config.SaveDaemonConfig(emptyTokPath, emptyCfg); err != nil {
+		t.Fatalf("SaveDaemonConfig: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"serve", "--config", emptyTokPath}, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected serve with empty token and allow_no_auth=false to fail")
+	}
+
+	// 4. getJSONWithBearer omits Authorization header when token is empty.
+	var seenAuth string
+	cli := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			seenAuth = r.Header.Get("Authorization")
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			_, _ = rec.WriteString(`{"ok":true,"version":"0.2.0"}`)
+			return rec.Result(), nil
+		}),
+	}
+	var health protocol.HealthResponse
+	if err := getJSONWithBearer(cli, "http://127.0.0.1:7822/v1/health", "", &health); err != nil {
+		t.Fatalf("getJSONWithBearer(empty token) failed: %v", err)
+	}
+	if seenAuth != "" {
+		t.Fatalf("Authorization header = %q, want empty when token is empty", seenAuth)
+	}
+}
+

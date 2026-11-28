@@ -144,6 +144,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) error {
 	stateDir := fsFlags.String("state-dir", defaults.StateDir, "daemon state directory")
 	enableTLS := fsFlags.Bool("tls", false, "generate self-signed TLS cert and enable HTTPS")
 	extraHosts := fsFlags.String("extra-hosts", "", "comma-separated extra SAN hosts/IPs for TLS certificate")
+	noAuth := fsFlags.Bool("no-auth", false, "disable Bearer token authentication (WARNING: trusted LAN or loopback only)")
 	force := fsFlags.Bool("force", false, "overwrite existing daemon.json")
 	if err := fsFlags.Parse(args); err != nil {
 		return err
@@ -177,13 +178,17 @@ func cmdInit(args []string, stdout, stderr io.Writer) error {
 		return errors.New("state dir (--state-dir) must not be empty")
 	}
 
-	token, err := security.GenerateToken()
-	if err != nil {
-		return err
-	}
-
 	cfg := defaults
-	cfg.Token = token
+	if *noAuth {
+		cfg.AllowNoAuth = true
+		cfg.Token = ""
+	} else {
+		token, err := security.GenerateToken()
+		if err != nil {
+			return err
+		}
+		cfg.Token = token
+	}
 	cfg.ListenAddr = strings.TrimSpace(*listenAddr)
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = defaults.ListenAddr
@@ -230,6 +235,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) error {
 	clientSnippet := config.ClientConfig{
 		URL:            buildClientURLHint(cfg.ListenAddr, cfg.TLS.Enabled),
 		Token:          cfg.Token,
+		NoAuth:         cfg.AllowNoAuth,
 		TLSFingerprint: tlsFingerprint,
 	}
 	snippetBytes, err := json.MarshalIndent(clientSnippet, "", "  ")
@@ -237,16 +243,26 @@ func cmdInit(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
+	authSummary := "Bearer token (enabled)"
+	if cfg.AllowNoAuth {
+		authSummary = "DISABLED (--no-auth; trusted LAN/loopback only)"
+	}
+
 	fmt.Fprintf(stdout, "Initialized mac-agentd configuration: %s\n", resolvedCfgPath)
 	fmt.Fprintf(stdout, "  Listen:         %s\n", cfg.ListenAddr)
 	fmt.Fprintf(stdout, "  Workspace Root: %s\n", cfg.WorkspaceRoot)
 	fmt.Fprintf(stdout, "  State Dir:      %s\n", cfg.StateDir)
+	fmt.Fprintf(stdout, "  Auth:           %s\n", authSummary)
 	fmt.Fprintf(stdout, "  TLS Enabled:    %v\n", cfg.TLS.Enabled)
 	if tlsFingerprint != "" {
 		fmt.Fprintf(stdout, "  TLS Fingerprint: %s\n", tlsFingerprint)
 	}
 	if addrs := daemon.LocalLANAddresses(); len(addrs) > 0 {
 		fmt.Fprintf(stdout, "  Detected LAN IPs: %s\n", strings.Join(addrs, ", "))
+	}
+	if cfg.AllowNoAuth {
+		fmt.Fprintln(stdout)
+		fmt.Fprintln(stdout, "WARNING: authentication is disabled (allow_no_auth=true). Only expose mac-agentd on a trusted LAN or 127.0.0.1 SSH tunnel.")
 	}
 	fmt.Fprintln(stdout)
 	fmt.Fprintf(stdout, "Windows client.json snippet (%s):\n", `%USERPROFILE%\.config\mac-agent\client.json`)
@@ -258,6 +274,7 @@ func cmdServe(args []string, stderr io.Writer) error {
 	fsFlags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fsFlags.SetOutput(stderr)
 	cfgPath := fsFlags.String("config", "", "path to daemon.json")
+	noAuth := fsFlags.Bool("no-auth", false, "disable Bearer token authentication (overrides daemon.json)")
 	if err := fsFlags.Parse(args); err != nil {
 		return err
 	}
@@ -266,8 +283,14 @@ func cmdServe(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(cfg.Token) == "" {
-		return errors.New("daemon token is empty; run `mac-agentd init` first")
+	if *noAuth {
+		cfg.AllowNoAuth = true
+	}
+	if !cfg.AllowNoAuth && strings.TrimSpace(cfg.Token) == "" {
+		return errors.New("daemon token is empty; run `mac-agentd init` first (or pass --no-auth / set allow_no_auth=true)")
+	}
+	if cfg.AllowNoAuth {
+		fmt.Fprintln(stderr, "WARNING: mac-agentd authentication is DISABLED (allow_no_auth=true); only use on a trusted LAN or loopback tunnel")
 	}
 
 	for _, dir := range []string{
@@ -302,11 +325,11 @@ func cmdServe(args []string, stderr io.Writer) error {
 			return fmt.Errorf("ensure TLS cert: %w", err)
 		}
 		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-		fmt.Fprintf(stderr, "mac-agentd %s listening on https://%s (TLS fingerprint=%s, keep_awake=%v)\n",
-			daemon.Version, cfg.ListenAddr, fp, keepAwakeActive)
+		fmt.Fprintf(stderr, "mac-agentd %s listening on https://%s (TLS fingerprint=%s, auth_enabled=%v, keep_awake=%v)\n",
+			daemon.Version, cfg.ListenAddr, fp, !cfg.AllowNoAuth, keepAwakeActive)
 	} else {
-		fmt.Fprintf(stderr, "mac-agentd %s listening on http://%s (keep_awake=%v)\n",
-			daemon.Version, cfg.ListenAddr, keepAwakeActive)
+		fmt.Fprintf(stderr, "mac-agentd %s listening on http://%s (auth_enabled=%v, keep_awake=%v)\n",
+			daemon.Version, cfg.ListenAddr, !cfg.AllowNoAuth, keepAwakeActive)
 	}
 
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -437,7 +460,9 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 	if loaded, loadErr := config.LoadDaemonConfig(resolvedCfgPath); loadErr == nil {
 		cfg = loaded
 		cfgStatus = "ok"
-		if strings.TrimSpace(cfg.Token) == "" {
+		if cfg.AllowNoAuth {
+			cfgStatus = "ok (WARNING: auth disabled via allow_no_auth=true)"
+		} else if strings.TrimSpace(cfg.Token) == "" {
 			cfgStatus = "present, but token is empty"
 		}
 	} else if !errors.Is(loadErr, fs.ErrNotExist) {
@@ -521,18 +546,25 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 
 	httpClient := security.NewPinnedHTTPClient(fp, 5*time.Second)
 	baseURL := buildLocalStatusURL(cfg.ListenAddr, cfg.TLS.Enabled)
+	statusToken := cfg.Token
+	if cfg.AllowNoAuth {
+		statusToken = ""
+	}
 
 	var health protocol.HealthResponse
-	if err := getJSONWithBearer(httpClient, baseURL+"/v1/health", cfg.Token, &health); err != nil {
+	if err := getJSONWithBearer(httpClient, baseURL+"/v1/health", statusToken, &health); err != nil {
 		return fmt.Errorf("daemon unreachable at %s: %w", baseURL, err)
 	}
 
 	var info protocol.HostInfoResponse
-	if err := getJSONWithBearer(httpClient, baseURL+"/v1/info", cfg.Token, &info); err != nil {
+	if err := getJSONWithBearer(httpClient, baseURL+"/v1/info", statusToken, &info); err != nil {
 		return fmt.Errorf("query /v1/info: %w", err)
 	}
 
 	fmt.Fprintf(stdout, "Daemon:         OK (v%s) at %s\n", health.Version, baseURL)
+	if cfg.AllowNoAuth {
+		fmt.Fprintln(stdout, "Auth:           disabled (allow_no_auth=true)")
+	}
 	fmt.Fprintf(stdout, "Host:           %s (%s/%s)\n", valueOrNA(info.Hostname), info.OS, info.Arch)
 	fmt.Fprintf(stdout, "Workspace Root: %s\n", info.WorkspaceRoot)
 	fmt.Fprintf(stdout, "Disk Free:      %.2f GiB\n", float64(info.DiskFreeBytes)/(1024*1024*1024))
@@ -861,7 +893,9 @@ func getJSONWithBearer(cli *http.Client, url, token string, dst any) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	if strings.TrimSpace(token) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
+	}
 
 	resp, err := cli.Do(req)
 	if err != nil {

@@ -552,8 +552,8 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body io.Rea
 	if err != nil {
 		return nil, fmt.Errorf("create request %s %s: %w", method, path, err)
 	}
-	if c.cfg.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
+	if !c.cfg.NoAuth && strings.TrimSpace(c.cfg.Token) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(c.cfg.Token))
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)

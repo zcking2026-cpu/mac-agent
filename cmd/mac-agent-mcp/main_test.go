@@ -281,3 +281,113 @@ func TestCLIPrintConfigAllClientsValid(t *testing.T) {
 		}
 	}
 }
+
+func newTestNoAuthServerHandler(t *testing.T) http.Handler {
+	t.Helper()
+	base := t.TempDir()
+	wsRoot := filepath.Join(base, "workspaces")
+	stateDir := filepath.Join(base, "state")
+	for _, d := range []string{wsRoot, stateDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+
+	dcfg := config.DaemonConfig{
+		ListenAddr:        "127.0.0.1:7820",
+		AllowNoAuth:       true,
+		WorkspaceRoot:     wsRoot,
+		StateDir:          stateDir,
+		MaxArtifactBytes:  10 << 20,
+		DefaultTimeoutSec: 30,
+		MaxTimeoutSec:     60,
+	}
+	store := syncer.NewStore(wsRoot, stateDir)
+	locks := jobs.NewLockManager()
+	jobMgr := jobs.NewManager(wsRoot, stateDir, locks, nil, dcfg.DefaultTimeoutSec, dcfg.MaxTimeoutSec, 20, 7)
+	sys := &mockSysInfo{
+		resp: protocol.HostInfoResponse{
+			Version:       daemon.Version,
+			OS:            "darwin",
+			Arch:          "arm64",
+			Hostname:      "mac-mini.local",
+			WorkspaceRoot: wsRoot,
+			DiskFreeBytes: 120 << 30,
+		},
+	}
+	return daemon.NewServer(dcfg, store, jobMgr, locks, nil, sys)
+}
+
+func TestCLINoAuthCheckAndServe(t *testing.T) {
+	handler := newTestNoAuthServerHandler(t)
+	origNewClient := newClientFn
+	t.Cleanup(func() { newClientFn = origNewClient })
+	newClientFn = func(cfg config.ClientConfig) *client.Client {
+		return client.NewWithHTTPClient(cfg, &http.Client{
+			Transport: &handlerRoundTripper{handler: handler},
+		})
+	}
+
+	// 1. Missing token without no_auth=true still fails closed.
+	urlOnlyPath := filepath.Join(t.TempDir(), "url-only.json")
+	if err := config.SaveClientConfig(urlOnlyPath, config.ClientConfig{
+		URL: "http://mac-mini.local:7820",
+	}); err != nil {
+		t.Fatalf("SaveClientConfig url-only: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"check", "--config", urlOnlyPath}, nil, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected check with empty token and no_auth=false to fail")
+	}
+
+	// 2. Passing --no-auth CLI flag allows connecting with url-only client.json.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"check", "--config", urlOnlyPath, "--no-auth"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("check --no-auth exit = %d, want 0 (stderr=%s)", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "auth disabled via no_auth=true") {
+		t.Fatalf("check --no-auth output missing disabled auth indicator:\n%s", stdout.String())
+	}
+
+	// 3. client.json with no_auth: true works for both check and serve.
+	noAuthCfgPath := filepath.Join(t.TempDir(), "noauth.json")
+	if err := config.SaveClientConfig(noAuthCfgPath, config.ClientConfig{
+		URL:    "http://mac-mini.local:7820",
+		NoAuth: true,
+	}); err != nil {
+		t.Fatalf("SaveClientConfig noauth: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"check", "--config", noAuthCfgPath}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("check(noauth.json) exit = %d, want 0 (stderr=%s)", code, stderr.String())
+	}
+
+	stdin := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}` + "\n")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"serve", "--config", noAuthCfgPath}, stdin, &stdout, &stderr); code != 0 {
+		t.Fatalf("serve(noauth.json) exit = %d, want 0 (stderr=%s)", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "no_auth=true") {
+		t.Fatalf("expected no_auth warning on stderr, got: %q", stderr.String())
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &parsed); err != nil {
+		t.Fatalf("serve stdout invalid JSON: %v\n%s", err, stdout.String())
+	}
+
+	// 4. Env-only fallback with MAC_AGENT_URL + MAC_AGENT_NO_AUTH=1 succeeds.
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("MAC_AGENT_CONFIG", "")
+	t.Setenv("MAC_AGENT_URL", "http://mac-mini.local:7820")
+	t.Setenv("MAC_AGENT_TOKEN", "")
+	t.Setenv("MAC_AGENT_NO_AUTH", "1")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"check"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("check(env MAC_AGENT_NO_AUTH=1) exit = %d, want 0 (stderr=%s)", code, stderr.String())
+	}
+}

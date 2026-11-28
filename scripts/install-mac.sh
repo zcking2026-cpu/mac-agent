@@ -12,6 +12,7 @@ Options:
   --bin <path>             Path to mac-agentd binary (defaults to matching arch binary nearby)
   --listen <addr>          Listen address passed to `mac-agentd init` (default: 0.0.0.0:7820)
   --tls                    Enable self-signed TLS during `mac-agentd init`
+  --no-auth                Disable Bearer token auth during `mac-agentd init` (trusted LAN/loopback only)
   --extra-hosts <list>     Comma-separated SAN hosts/IPs passed to `mac-agentd init`
   --sign-identity <name>   Optional codesign identity to sign mac-agentd before atomic install
   -h, --help               Show this help message
@@ -23,6 +24,7 @@ LISTEN_ADDR=""
 EXTRA_HOSTS=""
 SIGN_IDENTITY=""
 ENABLE_TLS=0
+NO_AUTH=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -65,6 +67,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --tls)
       ENABLE_TLS=1
+      shift
+      ;;
+    --no-auth)
+      NO_AUTH=1
       shift
       ;;
     -h|--help)
@@ -166,6 +172,9 @@ if [[ ! -f "${CONFIG_PATH}" ]]; then
   if [[ "${ENABLE_TLS}" -eq 1 ]]; then
     INIT_ARGS+=(--tls)
   fi
+  if [[ "${NO_AUTH}" -eq 1 ]]; then
+    INIT_ARGS+=(--no-auth)
+  fi
   if [[ -n "${EXTRA_HOSTS}" ]]; then
     INIT_ARGS+=(--extra-hosts "${EXTRA_HOSTS}")
   fi
@@ -176,8 +185,8 @@ if [[ ! -f "${CONFIG_PATH}" ]]; then
   fi
 else
   echo "Preserving existing config at ${CONFIG_PATH}."
-  if [[ "${ENABLE_TLS}" -eq 1 || -n "${LISTEN_ADDR}" || -n "${EXTRA_HOSTS}" ]]; then
-    echo "Note: --tls/--listen/--extra-hosts are only applied when initializing a new config (run '${TARGET_BIN} init --force ...' to regenerate)."
+  if [[ "${ENABLE_TLS}" -eq 1 || "${NO_AUTH}" -eq 1 || -n "${LISTEN_ADDR}" || -n "${EXTRA_HOSTS}" ]]; then
+    echo "Note: --tls/--no-auth/--listen/--extra-hosts are only applied when initializing a new config (run '${TARGET_BIN} init --force ...' to regenerate)."
   fi
 fi
 

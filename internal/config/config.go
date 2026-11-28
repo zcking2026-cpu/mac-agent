@@ -23,7 +23,8 @@ type TLSConfig struct {
 // DaemonConfig holds configuration for mac-agentd on macOS.
 type DaemonConfig struct {
 	ListenAddr              string            `json:"listen_addr"`
-	Token                   string            `json:"token"`
+	Token                   string            `json:"token,omitempty"`
+	AllowNoAuth             bool              `json:"allow_no_auth,omitempty"`
 	WorkspaceRoot           string            `json:"workspace_root"`
 	StateDir                string            `json:"state_dir"`
 	MaxArtifactBytes        int64             `json:"max_artifact_bytes"`
@@ -70,7 +71,8 @@ func (c DaemonConfig) IsSudoBlocked() bool {
 // ClientConfig holds configuration for mac-agent-mcp on Windows.
 type ClientConfig struct {
 	URL               string   `json:"url"`
-	Token             string   `json:"token"`
+	Token             string   `json:"token,omitempty"`
+	NoAuth            bool     `json:"no_auth,omitempty"`
 	TLSFingerprint    string   `json:"tls_fingerprint,omitempty"`
 	AllowedOutputDirs []string `json:"allowed_output_dirs,omitempty"`
 	ExecutableGlobs   []string `json:"executable_globs,omitempty"`
@@ -170,7 +172,7 @@ func SaveDaemonConfig(path string, cfg DaemonConfig) error {
 }
 
 // LoadClientConfig reads client configuration from path (or MAC_AGENT_CONFIG / default client.json)
-// and applies MAC_AGENT_URL, MAC_AGENT_TOKEN, and MAC_AGENT_TLS_FINGERPRINT env overrides.
+// and applies MAC_AGENT_URL, MAC_AGENT_TOKEN, MAC_AGENT_NO_AUTH, and MAC_AGENT_TLS_FINGERPRINT env overrides.
 func LoadClientConfig(path string) (ClientConfig, error) {
 	explicitPath := path != ""
 	if path == "" {
@@ -190,7 +192,7 @@ func LoadClientConfig(path string) (ClientConfig, error) {
 	var cfg ClientConfig
 	data, err := os.ReadFile(path)
 	if err != nil {
-		hasEnvOverride := os.Getenv("MAC_AGENT_URL") != "" || os.Getenv("MAC_AGENT_TOKEN") != ""
+		hasEnvOverride := os.Getenv("MAC_AGENT_URL") != "" || os.Getenv("MAC_AGENT_TOKEN") != "" || os.Getenv("MAC_AGENT_NO_AUTH") != ""
 		if !explicitPath && errors.Is(err, fs.ErrNotExist) && hasEnvOverride {
 			// Allow environment-only configuration when default client.json does not exist.
 		} else {
@@ -206,6 +208,13 @@ func LoadClientConfig(path string) (ClientConfig, error) {
 	if v := os.Getenv("MAC_AGENT_TOKEN"); v != "" {
 		cfg.Token = v
 	}
+	if v := strings.TrimSpace(os.Getenv("MAC_AGENT_NO_AUTH")); v != "" {
+		parsed, parseErr := parseBoolEnv(v)
+		if parseErr != nil {
+			return ClientConfig{}, fmt.Errorf("invalid MAC_AGENT_NO_AUTH %q: %w", v, parseErr)
+		}
+		cfg.NoAuth = parsed
+	}
 	if v := os.Getenv("MAC_AGENT_TLS_FINGERPRINT"); v != "" {
 		cfg.TLSFingerprint = v
 	}
@@ -214,6 +223,17 @@ func LoadClientConfig(path string) (ClientConfig, error) {
 		cfg.AllowedOutputDirs[i] = expandHome(dir)
 	}
 	return cfg, nil
+}
+
+func parseBoolEnv(raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
+	default:
+		return false, errors.New("expected true/false or 1/0")
+	}
 }
 
 // SaveClientConfig writes client configuration as indented JSON with mode 0600.

@@ -3,6 +3,7 @@
 param(
     [string]$MacUrl,
     [string]$Token,
+    [switch]$NoAuth,
     [string]$TlsFingerprint,
     [string[]]$AllowedOutputDirs,
     [string]$BinaryPath,
@@ -13,8 +14,17 @@ $ErrorActionPreference = 'Stop'
 
 $hasUrl = -not [string]::IsNullOrWhiteSpace($MacUrl)
 $hasToken = -not [string]::IsNullOrWhiteSpace($Token)
-if ($hasUrl -xor $hasToken) {
-    throw 'Both -MacUrl and -Token must be provided together when configuring client.json.'
+if ($NoAuth -and $hasToken) {
+    throw 'Cannot pass both -Token and -NoAuth.'
+}
+if ($NoAuth -and (-not $hasUrl)) {
+    throw '-MacUrl is required when -NoAuth is specified.'
+}
+if ($hasToken -and (-not $hasUrl)) {
+    throw '-MacUrl is required when -Token is specified.'
+}
+if ($hasUrl -and (-not $hasToken) -and (-not $NoAuth)) {
+    throw 'Provide -Token (or pass -NoAuth to disable authentication) together with -MacUrl when configuring client.json.'
 }
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -47,19 +57,25 @@ if (-not [string]::Equals($srcResolved, $dstResolved, [System.StringComparison]:
 }
 Write-Host "Installed binary: $targetBin"
 
-# 2. Write %USERPROFILE%\.config\mac-agent\client.json (if -MacUrl and -Token supplied)
+# 2. Write %USERPROFILE%\.config\mac-agent\client.json (if -MacUrl and -Token/-NoAuth supplied)
 $configDir = Join-Path $env:USERPROFILE '.config\mac-agent'
 $clientConfigPath = Join-Path $configDir 'client.json'
 
-if ($hasUrl -and $hasToken) {
+if ($hasUrl -and ($hasToken -or $NoAuth)) {
     if ((Test-Path -LiteralPath $clientConfigPath) -and (-not $Force)) {
         Write-Host "Preserving existing client config at $clientConfigPath (pass -Force to overwrite)."
     }
     else {
         New-Item -ItemType Directory -Force -Path $configDir | Out-Null
         $cfg = [ordered]@{
-            url   = $MacUrl.Trim()
-            token = $Token.Trim()
+            url = $MacUrl.Trim()
+        }
+        if ($NoAuth) {
+            $cfg['no_auth'] = $true
+            Write-Warning 'Configured client.json with no_auth=true (no Bearer token). Only use on a trusted LAN or loopback tunnel.'
+        }
+        else {
+            $cfg['token'] = $Token.Trim()
         }
         if (-not [string]::IsNullOrWhiteSpace($TlsFingerprint)) {
             $cfg['tls_fingerprint'] = $TlsFingerprint.Trim()
@@ -79,8 +95,8 @@ elseif (Test-Path -LiteralPath $clientConfigPath) {
     Write-Host "Preserving existing client config at $clientConfigPath."
 }
 else {
-    Write-Warning "No client.json written because -MacUrl and -Token were not provided."
-    Write-Host "Create $clientConfigPath or re-run with -MacUrl and -Token before running checks."
+    Write-Warning 'No client.json written because -MacUrl and -Token (or -NoAuth) were not provided.'
+    Write-Host "Create $clientConfigPath or re-run with -MacUrl and -Token (or -NoAuth) before running checks."
 }
 
 # 3. Install Antigravity plugin bundle to %USERPROFILE%\.gemini\config\plugins\mac-agent\

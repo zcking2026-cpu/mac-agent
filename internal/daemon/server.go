@@ -97,6 +97,9 @@ func NewServerWithDeps(
 
 	s.registerV2Routes(mux)
 
+	if cfg.AllowNoAuth {
+		return mux
+	}
 	return security.BearerAuthMiddleware(cfg.Token, mux)
 }
 

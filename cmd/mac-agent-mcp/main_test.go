@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -10,12 +12,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mac-agent/mac-agent/internal/client"
 	"github.com/mac-agent/mac-agent/internal/config"
 	"github.com/mac-agent/mac-agent/internal/daemon"
 	"github.com/mac-agent/mac-agent/internal/jobs"
+	"github.com/mac-agent/mac-agent/internal/lease"
 	"github.com/mac-agent/mac-agent/internal/protocol"
 	"github.com/mac-agent/mac-agent/internal/syncer"
 )
@@ -65,13 +70,18 @@ func newTestServerHandler(t *testing.T) http.Handler {
 	}
 
 	dcfg := config.DaemonConfig{
-		ListenAddr:        "127.0.0.1:7820",
-		Token:             testToken,
-		WorkspaceRoot:     wsRoot,
-		StateDir:          stateDir,
-		MaxArtifactBytes:  10 << 20,
-		DefaultTimeoutSec: 30,
-		MaxTimeoutSec:     60,
+		ListenAddr:         "127.0.0.1:7820",
+		Token:              testToken,
+		WorkspaceRoot:      wsRoot,
+		StateDir:           stateDir,
+		MaxArtifactBytes:   10 << 20,
+		DefaultTimeoutSec:  30,
+		MaxTimeoutSec:      60,
+		MaxConcurrentJobs:  2,
+		MaxQueuedJobs:      20,
+		MaxQueueWaitSec:    1800,
+		DefaultLeaseTTLSec: 180,
+		MaxLeaseTTLSec:     1800,
 	}
 	store := syncer.NewStore(wsRoot, stateDir)
 	locks := jobs.NewLockManager()
@@ -118,9 +128,20 @@ func TestCLICheckAndServe(t *testing.T) {
 		t.Fatalf("SaveClientConfig: %v", err)
 	}
 
+	// Acquire a temporary lease so `check` reports Active Leases: 1, then release it.
+	tempCli := newClientFn(config.ClientConfig{URL: "https://mac-mini.local:7820", Token: testToken})
+	chkLease, err := tempCli.AcquireLease(context.Background(), protocol.LeaseAcquireRequest{
+		Resource: "desktop",
+		Owner:    "check-test",
+	})
+	if err != nil {
+		t.Fatalf("AcquireLease for check test: %v", err)
+	}
+
 	// 1. `check --config ...` prints full diagnostic summary and exits 0.
 	var stdout, stderr bytes.Buffer
 	code := run([]string{"check", "--config", cfgPath}, nil, &stdout, &stderr)
+	_ = tempCli.ReleaseLease(context.Background(), chkLease.LeaseID)
 	if code != 0 {
 		t.Fatalf("check exit = %d, want 0 (stderr=%s)", code, stderr.String())
 	}
@@ -132,6 +153,8 @@ func TestCLICheckAndServe(t *testing.T) {
 		"Xcode 16.2",
 		"xcrun simctl: true",
 		"Keep-Awake:     true",
+		"Concurrency:    0/2, queued=0",
+		"Active Leases:  1",
 	} {
 		if !strings.Contains(outStr, want) {
 			t.Fatalf("check output missing %q:\n%s", want, outStr)
@@ -194,8 +217,8 @@ func TestCLICheckAndServe(t *testing.T) {
 }
 
 func TestCLIPrintConfigAllClientsValid(t *testing.T) {
-	if Version != "0.2.0" {
-		t.Fatalf("Version = %q, want 0.2.0", Version)
+	if Version != "0.3.0" {
+		t.Fatalf("Version = %q, want 0.3.0", Version)
 	}
 
 	winExe := `C:\Users\Alice Smith\.local\bin\mac-agent-mcp.exe`
@@ -389,5 +412,243 @@ func TestCLINoAuthCheckAndServe(t *testing.T) {
 	stderr.Reset()
 	if code := run([]string{"check"}, nil, &stdout, &stderr); code != 0 {
 		t.Fatalf("check(env MAC_AGENT_NO_AUTH=1) exit = %d, want 0 (stderr=%s)", code, stderr.String())
+	}
+}
+
+func TestCLIServeReleasesTrackedLeasesOnExit(t *testing.T) {
+	base := t.TempDir()
+	wsRoot := filepath.Join(base, "workspaces")
+	stateDir := filepath.Join(base, "state")
+	for _, d := range []string{wsRoot, stateDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+	dcfg := config.DaemonConfig{
+		ListenAddr:         "127.0.0.1:7820",
+		Token:              testToken,
+		WorkspaceRoot:      wsRoot,
+		StateDir:           stateDir,
+		MaxArtifactBytes:   10 << 20,
+		DefaultTimeoutSec:  30,
+		MaxTimeoutSec:      60,
+		DefaultLeaseTTLSec: 180,
+		MaxLeaseTTLSec:     1800,
+	}
+	store := syncer.NewStore(wsRoot, stateDir)
+	locks := jobs.NewLockManager()
+	jobMgr := jobs.NewManager(wsRoot, stateDir, locks, nil, dcfg.DefaultTimeoutSec, dcfg.MaxTimeoutSec, 20, 7)
+	leases := lease.NewManager(dcfg.DefaultLeaseTTLSec, dcfg.MaxLeaseTTLSec)
+	sys := &mockSysInfo{
+		resp: protocol.HostInfoResponse{
+			Version:       daemon.Version,
+			OS:            "darwin",
+			Arch:          "arm64",
+			Hostname:      "mac-mini.local",
+			WorkspaceRoot: wsRoot,
+		},
+	}
+	handler := daemon.NewServerWithDeps(dcfg, store, jobMgr, locks, nil, sys, daemon.V2Deps{Leases: leases})
+
+	origNewClient := newClientFn
+	t.Cleanup(func() { newClientFn = origNewClient })
+	newClientFn = func(cfg config.ClientConfig) *client.Client {
+		return client.NewWithHTTPClient(cfg, &http.Client{
+			Transport: &handlerRoundTripper{handler: handler},
+		})
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "client.json")
+	if err := config.SaveClientConfig(cfgPath, config.ClientConfig{
+		URL:   "http://mac-mini.local:7820",
+		Token: testToken,
+	}); err != nil {
+		t.Fatalf("SaveClientConfig: %v", err)
+	}
+
+	pr, pw := io.Pipe()
+	var stdout, stderr bytes.Buffer
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- run([]string{"serve", "--config", cfgPath}, pr, &stdout, &stderr)
+	}()
+
+	reqLines := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mac_lease","arguments":{"action":"acquire","resource":"desktop","owner":"stdio-exit-test"}}}`,
+	}, "\n") + "\n"
+	if _, err := io.WriteString(pw, reqLines); err != nil {
+		t.Fatalf("write MCP requests: %v", err)
+	}
+
+	// Wait until the daemon sees the active lease, then close stdin (EOF).
+	deadline := time.Now().Add(3 * time.Second)
+	for leases.ActiveCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if leases.ActiveCount() != 1 {
+		_ = pw.Close()
+		<-doneCh
+		t.Fatalf("expected 1 active lease before EOF, got %d (stdout=%s stderr=%s)", leases.ActiveCount(), stdout.String(), stderr.String())
+	}
+
+	if err := pw.Close(); err != nil {
+		t.Fatalf("close stdin pipe: %v", err)
+	}
+	exitCode := <-doneCh
+	if exitCode != 0 {
+		t.Fatalf("serve exit = %d, want 0 (stderr=%s)", exitCode, stderr.String())
+	}
+	if got := leases.ActiveCount(); got != 0 {
+		t.Fatalf("expected 0 active leases after cmdServe exit, got %d", got)
+	}
+}
+
+func TestCLIUpgradeMacSameVersionInstanceIDVerification(t *testing.T) {
+	origDelay := upgradePollInitialDelay
+	origInterval := upgradePollInterval
+	upgradePollInitialDelay = 5 * time.Millisecond
+	upgradePollInterval = 5 * time.Millisecond
+	t.Cleanup(func() {
+		upgradePollInitialDelay = origDelay
+		upgradePollInterval = origInterval
+	})
+
+	binPayload := []byte("\xfe\xed\xfa\xcfmock-mac-agentd-darwin-arm64")
+	sum := sha256.Sum256(binPayload)
+	sumHex := hex.EncodeToString(sum[:])
+
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+	distDir := filepath.Join(workDir, "dist")
+	if err := os.MkdirAll(distDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll dist: %v", err)
+	}
+	binPath := filepath.Join(distDir, "mac-agentd-darwin-arm64")
+	if err := os.WriteFile(binPath, binPayload, 0o755); err != nil {
+		t.Fatalf("write mock binary: %v", err)
+	}
+
+	cfgPath := filepath.Join(workDir, "client.json")
+	if err := config.SaveClientConfig(cfgPath, config.ClientConfig{
+		URL:   "http://mac-mini.local:7820",
+		Token: testToken,
+	}); err != nil {
+		t.Fatalf("SaveClientConfig: %v", err)
+	}
+
+	// 1. Success path: 1st health poll still returns inst_old (must keep waiting), 2nd returns inst_new -> exit 0.
+	var pollCount atomic.Int32
+	var gotSHA, gotForce, gotSign string
+	mux1 := http.NewServeMux()
+	mux1.HandleFunc("GET /v1/info", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.HostInfoResponse{
+			Version: "0.3.0",
+			OS:      "darwin",
+			Arch:    "arm64",
+		})
+	})
+	mux1.HandleFunc("POST /v1/daemon/upgrade", func(w http.ResponseWriter, r *http.Request) {
+		gotSHA = r.URL.Query().Get("sha256")
+		gotForce = r.URL.Query().Get("force")
+		gotSign = r.URL.Query().Get("sign_identity")
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.DaemonUpgradeResponse{
+			OK:            true,
+			OldVersion:    "0.3.0",
+			NewVersion:    "0.3.0",
+			OldInstanceID: "inst_old",
+			SHA256:        sumHex,
+			BinaryPath:    "/Users/test/.local/bin/mac-agentd",
+			RestartMode:   "reexec",
+			Restarting:    true,
+		})
+	})
+	mux1.HandleFunc("GET /v1/health", func(w http.ResponseWriter, _ *http.Request) {
+		n := pollCount.Add(1)
+		instID := "inst_old"
+		if n >= 2 {
+			instID = "inst_new"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.HealthResponse{
+			OK:         true,
+			Version:    "0.3.0",
+			InstanceID: instID,
+		})
+	})
+
+	origNewClient := newClientFn
+	t.Cleanup(func() { newClientFn = origNewClient })
+	newClientFn = func(cfg config.ClientConfig) *client.Client {
+		return client.NewWithHTTPClient(cfg, &http.Client{
+			Transport: &handlerRoundTripper{handler: mux1},
+		})
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"upgrade-mac", "--config", cfgPath, "--force", "--sign-identity", "Apple Development: Test", "--wait-sec", "2"}, nil, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("upgrade-mac exit = %d, want 0 (stdout=%s stderr=%s)", code, stdout.String(), stderr.String())
+	}
+	if pollCount.Load() < 2 {
+		t.Fatalf("expected >= 2 health polls (must wait past inst_old), got %d", pollCount.Load())
+	}
+	if gotSHA != sumHex || gotForce != "true" || gotSign != "Apple Development: Test" {
+		t.Fatalf("unexpected upgrade query params: sha=%q force=%q sign=%q", gotSHA, gotForce, gotSign)
+	}
+	if !strings.Contains(stdout.String(), "inst_new") || !strings.Contains(stdout.String(), "0.3.0 -> 0.3.0") {
+		t.Fatalf("unexpected upgrade-mac stdout:\n%s", stdout.String())
+	}
+
+	// 2. Timeout path: instance_id never changes from inst_old -> exits non-zero.
+	muxTimeout := http.NewServeMux()
+	muxTimeout.HandleFunc("GET /v1/info", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.HostInfoResponse{
+			Version: "0.3.0",
+			OS:      "darwin",
+			Arch:    "arm64",
+		})
+	})
+	muxTimeout.HandleFunc("POST /v1/daemon/upgrade", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.DaemonUpgradeResponse{
+			OK:            true,
+			OldVersion:    "0.3.0",
+			NewVersion:    "0.3.0",
+			OldInstanceID: "inst_old",
+			SHA256:        sumHex,
+			BinaryPath:    "/Users/test/.local/bin/mac-agentd",
+			RestartMode:   "reexec",
+			Restarting:    true,
+		})
+	})
+	muxTimeout.HandleFunc("GET /v1/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.HealthResponse{
+			OK:         true,
+			Version:    "0.3.0",
+			InstanceID: "inst_old",
+		})
+	})
+
+	newClientFn = func(cfg config.ClientConfig) *client.Client {
+		return client.NewWithHTTPClient(cfg, &http.Client{
+			Transport: &handlerRoundTripper{handler: muxTimeout},
+		})
+	}
+	stdout.Reset()
+	stderr.Reset()
+	failCode := run([]string{"upgrade-mac", "--config", cfgPath, "--bin", binPath, "--wait-sec", "1"}, nil, &stdout, &stderr)
+	if failCode == 0 {
+		t.Fatalf("expected upgrade-mac timeout when instance_id stays inst_old to fail non-zero")
+	}
+	if !strings.Contains(stderr.String(), "inst_old") {
+		t.Fatalf("expected timeout error on stderr to mention inst_old, got: %s", stderr.String())
 	}
 }

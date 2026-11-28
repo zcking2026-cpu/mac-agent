@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/mac-agent/mac-agent/internal/device"
 	"github.com/mac-agent/mac-agent/internal/envmgr"
 	"github.com/mac-agent/mac-agent/internal/jobs"
+	"github.com/mac-agent/mac-agent/internal/lease"
 	"github.com/mac-agent/mac-agent/internal/protocol"
 	"github.com/mac-agent/mac-agent/internal/recording"
 	"github.com/mac-agent/mac-agent/internal/security"
@@ -42,6 +44,9 @@ var (
 	newSigningManagerFn  = func(configDir, stateDir string, runner simulator.CommandRunner, audit *security.AuditLogger) signing.Manager {
 		return signing.NewExecManager(configDir, stateDir, runner, audit, nil)
 	}
+	execOrRollbackFn     = daemon.ExecOrRollback
+	restartDrainDelay    = 300 * time.Millisecond
+	buildDaemonRuntimeFn = buildDaemonRuntime
 )
 
 func main() {
@@ -106,6 +111,9 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 1
 		}
 		return 0
+	case "version":
+		fmt.Fprintf(stdout, "mac-agentd %s (%s/%s)\n", daemon.Version, runtime.GOOS, runtime.GOARCH)
+		return 0
 	default:
 		fmt.Fprintf(stderr, "unknown subcommand %q\n\n", sub)
 		printUsage(stderr)
@@ -127,6 +135,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  doctor             Inspect Mac environment, toolchains, sleep settings, and LaunchAgent")
 	fmt.Fprintln(w, "  status             Query local daemon health and active jobs")
 	fmt.Fprintln(w, "  signing            Manage isolated build keychain certificates (e.g. signing import-cert)")
+	fmt.Fprintln(w, "  version            Print daemon version and platform")
 }
 
 func cmdInit(args []string, stdout, stderr io.Writer) error {
@@ -145,6 +154,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) error {
 	enableTLS := fsFlags.Bool("tls", false, "generate self-signed TLS cert and enable HTTPS")
 	extraHosts := fsFlags.String("extra-hosts", "", "comma-separated extra SAN hosts/IPs for TLS certificate")
 	noAuth := fsFlags.Bool("no-auth", false, "disable Bearer token authentication (WARNING: trusted LAN or loopback only)")
+	codesignIdentity := fsFlags.String("codesign-identity", "", "optional Apple codesign identity preserved across remote upgrades")
 	force := fsFlags.Bool("force", false, "overwrite existing daemon.json")
 	if err := fsFlags.Parse(args); err != nil {
 		return err
@@ -195,6 +205,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) error {
 	}
 	cfg.WorkspaceRoot = resolvedWSRoot
 	cfg.StateDir = resolvedStateDir
+	cfg.CodesignIdentity = strings.TrimSpace(*codesignIdentity)
 	cfg.TLS.Enabled = *enableTLS
 	cfgDir := filepath.Dir(resolvedCfgPath)
 	cfg.TLS.CertPath = filepath.Join(cfgDir, "cert.pem")
@@ -254,6 +265,9 @@ func cmdInit(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, "  State Dir:      %s\n", cfg.StateDir)
 	fmt.Fprintf(stdout, "  Auth:           %s\n", authSummary)
 	fmt.Fprintf(stdout, "  TLS Enabled:    %v\n", cfg.TLS.Enabled)
+	if cfg.CodesignIdentity != "" {
+		fmt.Fprintf(stdout, "  Codesign ID:    %s\n", cfg.CodesignIdentity)
+	}
 	if tlsFingerprint != "" {
 		fmt.Fprintf(stdout, "  TLS Fingerprint: %s\n", tlsFingerprint)
 	}
@@ -311,11 +325,12 @@ func cmdServe(args []string, stderr io.Writer) error {
 	}
 	defer stopKeepAwake()
 
-	handler := buildDaemonHandler(cfg, *cfgPath, keepAwakeActive)
+	restartCh := make(chan daemon.UpgradeRestartRequest, 1)
+	rt := buildDaemonRuntimeFn(cfg, *cfgPath, keepAwakeActive, restartCh)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           handler,
+		Handler:           rt.handler,
 		ReadHeaderTimeout: 30 * time.Second,
 	}
 
@@ -360,6 +375,45 @@ func cmdServe(args []string, stderr io.Writer) error {
 			return fmt.Errorf("graceful shutdown: %w", err)
 		}
 		return <-errCh
+	case req := <-restartCh:
+		fmt.Fprintf(stderr, "mac-agentd upgrade committed; draining and restarting into %s...\n", req.TargetExe)
+		if restartDrainDelay > 0 {
+			time.Sleep(restartDrainDelay)
+		}
+
+		tearCtx, tearCancel := context.WithTimeout(context.Background(), 8*time.Second)
+		var wg sync.WaitGroup
+		if rt.jobMgr != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rt.jobMgr.CancelAllActiveAndQueued(tearCtx)
+			}()
+		}
+		if rt.recordings != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rt.recordings.StopAllActive(tearCtx)
+			}()
+		}
+		wg.Wait()
+		tearCancel()
+
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
+		}
+		cancel()
+		<-errCh
+
+		stopSignals()
+		stopKeepAwake()
+
+		if err := execOrRollbackFn(req.TargetExe, os.Args, os.Environ()); err != nil {
+			return fmt.Errorf("restart into %q: %w", req.TargetExe, err)
+		}
+		return nil
 	}
 }
 
@@ -569,14 +623,52 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, "Workspace Root: %s\n", info.WorkspaceRoot)
 	fmt.Fprintf(stdout, "Disk Free:      %.2f GiB\n", float64(info.DiskFreeBytes)/(1024*1024*1024))
 	fmt.Fprintf(stdout, "Keep-Awake:     %v (pmset: %s)\n", info.Sleep.KeepAwakeActive, valueOrNA(info.Sleep.PmsetSummary))
+	if info.Concurrency != nil {
+		fmt.Fprintf(stdout, "Concurrency:    %d/%d running (queued=%d, max_queued=%d)\n",
+			info.Concurrency.RunningSlots, info.Concurrency.MaxConcurrentJobs,
+			info.Concurrency.QueuedCount, info.Concurrency.MaxQueuedJobs)
+	}
 	fmt.Fprintf(stdout, "Active Jobs:    %d\n", len(info.ActiveJobs))
 	for _, j := range info.ActiveJobs {
 		fmt.Fprintf(stdout, "  - %s [%s] %s (%s)\n", j.JobID, j.WorkspaceID, j.Command, j.Status)
 	}
+	if len(info.QueuedJobs) > 0 {
+		fmt.Fprintf(stdout, "Queued Jobs:    %d\n", len(info.QueuedJobs))
+		for _, j := range info.QueuedJobs {
+			fmt.Fprintf(stdout, "  - #%d %s [%s] %s (%s)\n", j.QueuePosition, j.JobID, j.WorkspaceID, j.Command, j.Status)
+		}
+	}
+	if len(info.ActiveLeases) > 0 {
+		fmt.Fprintf(stdout, "Active Leases:  %d\n", len(info.ActiveLeases))
+		for _, l := range info.ActiveLeases {
+			target := l.Resource
+			if l.Target != "" {
+				target += ":" + l.Target
+			}
+			fmt.Fprintf(stdout, "  - %s owner=%s remaining=%ds\n", target, l.Owner, l.RemainingSec)
+		}
+	}
 	return nil
 }
 
+type daemonRuntime struct {
+	handler    http.Handler
+	jobMgr     *jobs.Manager
+	recordings *recording.Manager
+	leases     *lease.Manager
+	upgrader   *daemon.Upgrader
+}
+
 func buildDaemonHandler(cfg config.DaemonConfig, cfgPath string, keepAwakeActive bool) http.Handler {
+	return buildDaemonRuntime(cfg, cfgPath, keepAwakeActive, nil).handler
+}
+
+func buildDaemonRuntime(
+	cfg config.DaemonConfig,
+	cfgPath string,
+	keepAwakeActive bool,
+	restartCh chan<- daemon.UpgradeRestartRequest,
+) daemonRuntime {
 	envStore := jobs.NewEnvStore(cfg.ExtraPath, cfg.ExtraEnv)
 	audit := security.NewAuditLogger(cfg.StateDir)
 	locks := jobs.NewLockManager()
@@ -652,8 +744,10 @@ func buildDaemonHandler(cfg config.DaemonConfig, cfgPath string, keepAwakeActive
 	doctor := envmgr.NewDoctor(cfg, envStore, runner, sim, desktopProbe, deviceProbe, signingProbe)
 	installer := envmgr.NewInstaller(cfg, envStore, jobMgr, audit, lookupBin)
 	sys := daemon.NewHostSysInfoProviderWithEnvStore(daemon.Version, cfg.WorkspaceRoot, keepAwakeActive, envStore)
+	leases := lease.NewManager(cfg.DefaultLeaseTTLSec, cfg.MaxLeaseTTLSec)
+	upgrader := daemon.NewUpgrader(cfg, restartCh)
 
-	return daemon.NewServerWithDeps(cfg, store, jobMgr, locks, sim, sys, daemon.V2Deps{
+	handler := daemon.NewServerWithDeps(cfg, store, jobMgr, locks, sim, sys, daemon.V2Deps{
 		EnvStore:   envStore,
 		Audit:      audit,
 		Doctor:     doctor,
@@ -664,7 +758,16 @@ func buildDaemonHandler(cfg config.DaemonConfig, cfgPath string, keepAwakeActive
 		Devices:    devices,
 		Signing:    signingMgr,
 		Desktop:    desk,
+		Leases:     leases,
+		Upgrader:   upgrader,
 	})
+	return daemonRuntime{
+		handler:    handler,
+		jobMgr:     jobMgr,
+		recordings: recordings,
+		leases:     leases,
+		upgrader:   upgrader,
+	}
 }
 
 func cmdSigning(args []string, stdin io.Reader, stdout, stderr io.Writer) error {

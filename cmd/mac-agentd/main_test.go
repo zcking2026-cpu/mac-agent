@@ -3,13 +3,19 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mac-agent/mac-agent/internal/config"
 	"github.com/mac-agent/mac-agent/internal/daemon"
@@ -485,6 +491,238 @@ func TestCLIInitNoAuthDoctorAndServeValidation(t *testing.T) {
 	}
 	if seenAuth != "" {
 		t.Fatalf("Authorization header = %q, want empty when token is empty", seenAuth)
+	}
+}
+
+func TestCLIVersionAndInitCodesignIdentity(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"version"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("version exit = %d, want 0 (stderr=%s)", code, stderr.String())
+	}
+	wantBanner := "mac-agentd 0.3.0 (" + runtime.GOOS + "/" + runtime.GOARCH + ")\n"
+	if stdout.String() != wantBanner {
+		t.Fatalf("version stdout = %q, want %q", stdout.String(), wantBanner)
+	}
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "cfg", "daemon.json")
+	wsRoot := filepath.Join(tmp, "ws")
+	stateDir := filepath.Join(tmp, "state")
+
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{
+		"init",
+		"--config", cfgPath,
+		"--workspace-root", wsRoot,
+		"--state-dir", stateDir,
+		"--codesign-identity", "  Apple Development: Test  ",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("init --codesign-identity exit = %d, want 0 (stderr=%s)", code, stderr.String())
+	}
+
+	cfg, err := config.LoadDaemonConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig: %v", err)
+	}
+	if cfg.CodesignIdentity != "Apple Development: Test" {
+		t.Fatalf("cfg.CodesignIdentity = %q, want %q", cfg.CodesignIdentity, "Apple Development: Test")
+	}
+	if !strings.Contains(stdout.String(), "Codesign ID:") || !strings.Contains(stdout.String(), "Apple Development: Test") {
+		t.Fatalf("expected Codesign ID in init stdout, got:\n%s", stdout.String())
+	}
+
+	// Verify V3 routes (/v1/leases, /v1/daemon/upgrade) are wired in buildDaemonHandler.
+	handler := buildDaemonHandler(cfg, cfgPath, false)
+	req := httptest.NewRequest(http.MethodGet, "/v1/leases", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "[]" {
+		t.Fatalf("GET /v1/leases = (%d, %q), want (200, [])", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCLIStatusV3OutputAndServeRestartTeardown(t *testing.T) {
+	// 1. cmdStatus prints Concurrency, Queued Jobs, and Active Leases when present.
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.HealthResponse{
+			OK:         true,
+			Version:    "0.3.0",
+			InstanceID: "inst_status1234",
+		})
+	})
+	mux.HandleFunc("GET /v1/info", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.HostInfoResponse{
+			Version:       "0.3.0",
+			OS:            "darwin",
+			Arch:          "arm64",
+			Hostname:      "mac-studio.local",
+			WorkspaceRoot: "/Users/test/workspaces",
+			DiskFreeBytes: 100 << 30,
+			ActiveJobs:    []protocol.JobInfo{{JobID: "job-1", WorkspaceID: "ws-1", Command: "xcodebuild", Status: protocol.JobRunning}},
+			QueuedJobs:    []protocol.JobInfo{{JobID: "job-2", WorkspaceID: "ws-2", Command: "cargo build", Status: protocol.JobQueued, QueuePosition: 1}},
+			Concurrency: &protocol.ConcurrencyInfo{
+				MaxConcurrentJobs: 2,
+				RunningSlots:      1,
+				QueuedCount:       1,
+				MaxQueuedJobs:     20,
+			},
+			ActiveLeases: []protocol.LeaseInfo{{
+				Resource:     "simulator",
+				Target:       "SIM-1111",
+				Owner:        "agent-1",
+				RemainingSec: 120,
+			}},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	statusCfgPath := filepath.Join(t.TempDir(), "daemon.json")
+	statusCfg := config.DefaultDaemonConfig()
+	statusCfg.ListenAddr = strings.TrimPrefix(srv.URL, "http://")
+	statusCfg.AllowNoAuth = true
+	if err := config.SaveDaemonConfig(statusCfgPath, statusCfg); err != nil {
+		t.Fatalf("SaveDaemonConfig status: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"status", "--config", statusCfgPath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("status exit = %d, want 0 (stderr=%s)", code, stderr.String())
+	}
+	statusOut := stdout.String()
+	for _, want := range []string{"Concurrency:", "1/2 running (queued=1, max_queued=20)", "Queued Jobs:    1", "job-2", "Active Leases:  1", "simulator:SIM-1111"} {
+		if !strings.Contains(statusOut, want) {
+			t.Fatalf("status output missing %q:\n%s", want, statusOut)
+		}
+	}
+
+	// 2. cmdServe restartCh teardown: cancels active job, shuts down server, and calls execOrRollbackFn.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	listenAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	serveDir := t.TempDir()
+	serveCfgPath := filepath.Join(serveDir, "daemon.json")
+	serveCfg := config.DefaultDaemonConfig()
+	serveCfg.ListenAddr = listenAddr
+	serveCfg.AllowNoAuth = true
+	serveCfg.KeepAwake = false
+	serveCfg.WorkspaceRoot = filepath.Join(serveDir, "ws")
+	serveCfg.StateDir = filepath.Join(serveDir, "state")
+	if err := config.SaveDaemonConfig(serveCfgPath, serveCfg); err != nil {
+		t.Fatalf("SaveDaemonConfig serve: %v", err)
+	}
+
+	targetExe := filepath.Join(serveDir, "mac-agentd-target")
+	if err := os.WriteFile(targetExe, []byte("OLD"), 0o755); err != nil {
+		t.Fatalf("write targetExe: %v", err)
+	}
+
+	origBuild := buildDaemonRuntimeFn
+	origExec := execOrRollbackFn
+	origDelay := restartDrainDelay
+	t.Cleanup(func() {
+		buildDaemonRuntimeFn = origBuild
+		execOrRollbackFn = origExec
+		restartDrainDelay = origDelay
+	})
+
+	restartDrainDelay = 5 * time.Millisecond
+	var runtimeRef daemonRuntime
+	buildDaemonRuntimeFn = func(cfg config.DaemonConfig, cfgPath string, keepAwakeActive bool, restartCh chan<- daemon.UpgradeRestartRequest) daemonRuntime {
+		rt := origBuild(cfg, cfgPath, keepAwakeActive, restartCh)
+		rt.upgrader.TargetGOOS = "darwin"
+		rt.upgrader.TargetGOARCH = "arm64"
+		rt.upgrader.ResolveExe = func() (string, error) { return targetExe, nil }
+		rt.upgrader.VerifyBinary = func(_ context.Context, _ string) (string, string, string, error) {
+			return "0.3.1", "darwin", "arm64", nil
+		}
+		runtimeRef = rt
+		return rt
+	}
+
+	var execCalledExe string
+	execOrRollbackFn = func(exe string, _ []string, _ []string) error {
+		execCalledExe = exe
+		return nil
+	}
+
+	var serveStderr bytes.Buffer
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- cmdServe([]string{"--config", serveCfgPath}, &serveStderr)
+	}()
+
+	baseURL := "http://" + listenAddr
+	hc := &http.Client{Timeout: 2 * time.Second}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, gErr := hc.Get(baseURL + "/v1/health")
+		if gErr == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Start a slow job so teardown has active work to cancel.
+	sleepCmd := "sleep 5"
+	if runtime.GOOS == "windows" {
+		sleepCmd = "ping -n 6 127.0.0.1 >nul"
+	}
+	jobBody, _ := json.Marshal(protocol.JobStartRequest{
+		WorkspaceID: "ws-restart",
+		Command:     sleepCmd,
+		WaitMs:      10,
+	})
+	jResp, err := hc.Post(baseURL+"/v1/jobs", "application/json", bytes.NewReader(jobBody))
+	if err != nil {
+		t.Fatalf("POST /v1/jobs: %v", err)
+	}
+	var startedJob protocol.JobInfo
+	_ = json.NewDecoder(jResp.Body).Decode(&startedJob)
+	_ = jResp.Body.Close()
+	if startedJob.Status != protocol.JobRunning {
+		t.Fatalf("expected running job before upgrade, got %+v", startedJob)
+	}
+
+	// Trigger upgrade with force=true.
+	payload := append([]byte{0xcf, 0xfa, 0xed, 0xfe}, []byte("NEW-DAEMON")...)
+	sum := sha256.Sum256(payload)
+	sumHex := hex.EncodeToString(sum[:])
+	uResp, err := hc.Post(baseURL+"/v1/daemon/upgrade?sha256="+sumHex+"&force=true", "application/octet-stream", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("POST /v1/daemon/upgrade: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, uResp.Body)
+	_ = uResp.Body.Close()
+	if uResp.StatusCode != http.StatusOK {
+		t.Fatalf("upgrade status = %d, want 200", uResp.StatusCode)
+	}
+
+	if sErr := <-serveDone; sErr != nil {
+		t.Fatalf("cmdServe returned error after upgrade: %v (stderr=%s)", sErr, serveStderr.String())
+	}
+	if execCalledExe != targetExe {
+		t.Fatalf("execOrRollbackFn target = %q, want %q", execCalledExe, targetExe)
+	}
+	if len(runtimeRef.jobMgr.ActiveJobs()) != 0 {
+		t.Fatalf("expected 0 active jobs after restart teardown, got %+v", runtimeRef.jobMgr.ActiveJobs())
+	}
+	if !strings.Contains(serveStderr.String(), "upgrade committed; draining and restarting") {
+		t.Fatalf("expected restart drain log on stderr, got: %s", serveStderr.String())
 	}
 }
 

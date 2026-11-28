@@ -14,7 +14,7 @@ import (
 	"github.com/mac-agent/mac-agent/internal/security"
 )
 
-// RegisterMacAgentTools registers all 21 mac_* MCP tools (11 V1 + 10 V2) on srv backed by cli.
+// RegisterMacAgentTools registers all 22 mac_* MCP tools (11 V1 + 10 V2 + 1 V3) on srv backed by cli.
 func RegisterMacAgentTools(srv *Server, cli *client.Client) {
 	if srv == nil || cli == nil {
 		return
@@ -32,12 +32,13 @@ func RegisterMacAgentTools(srv *Server, cli *client.Client) {
 	registerSimScreenshotTool(srv, cli)
 	registerSimLogsTool(srv, cli)
 	registerV2Tools(srv, cli)
+	registerV3Tools(srv, cli)
 }
 
 func registerStatusTool(srv *Server, cli *client.Client) {
 	srv.RegisterTool(ToolDef{
 		Name:        "mac_status",
-		Description: "Check Mac daemon connectivity, OS/arch, Xcode/Swift/Rust/Node/CocoaPods toolchains, disk space, anti-sleep status, and active jobs.",
+		Description: "Check Mac daemon connectivity, OS/arch, Xcode/Swift/Rust/Node/CocoaPods toolchains, disk space, anti-sleep status, active/queued jobs, build concurrency, and active leases.",
 		InputSchema: objectSchema(map[string]any{}, nil),
 	}, func(ctx context.Context, _ json.RawMessage) (CallToolResult, error) {
 		health, err := cli.Health(ctx)
@@ -48,17 +49,32 @@ func registerStatusTool(srv *Server, cli *client.Client) {
 		if err != nil {
 			return CallToolResult{}, err
 		}
+		activeJobs := info.ActiveJobs
+		if activeJobs == nil {
+			activeJobs = []protocol.JobInfo{}
+		}
+		queuedJobs := info.QueuedJobs
+		if queuedJobs == nil {
+			queuedJobs = []protocol.JobInfo{}
+		}
+		activeLeases := info.ActiveLeases
+		if activeLeases == nil {
+			activeLeases = []protocol.LeaseInfo{}
+		}
 		return jsonResult(struct {
-			OK            bool                   `json:"ok"`
-			Version       string                 `json:"version"`
-			OS            string                 `json:"os"`
-			Arch          string                 `json:"arch"`
-			Hostname      string                 `json:"hostname"`
-			WorkspaceRoot string                 `json:"workspace_root"`
-			DiskFreeBytes uint64                 `json:"disk_free_bytes"`
-			Toolchains    protocol.ToolchainInfo `json:"toolchains"`
-			Sleep         protocol.SleepStatus   `json:"sleep"`
-			ActiveJobs    []protocol.JobInfo     `json:"active_jobs"`
+			OK            bool                      `json:"ok"`
+			Version       string                    `json:"version"`
+			OS            string                    `json:"os"`
+			Arch          string                    `json:"arch"`
+			Hostname      string                    `json:"hostname"`
+			WorkspaceRoot string                    `json:"workspace_root"`
+			DiskFreeBytes uint64                    `json:"disk_free_bytes"`
+			Toolchains    protocol.ToolchainInfo    `json:"toolchains"`
+			Sleep         protocol.SleepStatus      `json:"sleep"`
+			ActiveJobs    []protocol.JobInfo        `json:"active_jobs"`
+			QueuedJobs    []protocol.JobInfo        `json:"queued_jobs"`
+			Concurrency   *protocol.ConcurrencyInfo `json:"concurrency,omitempty"`
+			ActiveLeases  []protocol.LeaseInfo      `json:"active_leases"`
 		}{
 			OK:            health.OK,
 			Version:       info.Version,
@@ -69,7 +85,10 @@ func registerStatusTool(srv *Server, cli *client.Client) {
 			DiskFreeBytes: info.DiskFreeBytes,
 			Toolchains:    info.Toolchains,
 			Sleep:         info.Sleep,
-			ActiveJobs:    info.ActiveJobs,
+			ActiveJobs:    activeJobs,
+			QueuedJobs:    queuedJobs,
+			Concurrency:   info.Concurrency,
+			ActiveLeases:  activeLeases,
 		})
 	})
 }
@@ -137,6 +156,7 @@ func registerExecTool(srv *Server, cli *client.Client) {
 			"timeout_sec":    intProp("Command timeout in seconds (default 900, max 3600)."),
 			"exclusive":      boolProp("Hold exclusive per-workspace lock (default true; set false for read-only inspection)."),
 			"wait_ms":        intProp("Milliseconds to wait before returning a running job_id (default 15000, max 30000)."),
+			"queue_policy":   enumProp("Global build concurrency queue policy: 'auto' (default), 'wait', or 'fail_fast'.", []string{"auto", "wait", "fail_fast"}),
 			"auto_sync":      boolProp("Run incremental mac_sync before executing the command (default true)."),
 			"include_git":    boolProp("Include .git/ when auto_sync is enabled (default false)."),
 			"extra_excludes": stringArrayProp("Additional ignore patterns passed to auto_sync."),
@@ -153,6 +173,7 @@ func registerExecTool(srv *Server, cli *client.Client) {
 			TimeoutSec    int               `json:"timeout_sec"`
 			Exclusive     *bool             `json:"exclusive"`
 			WaitMs        *int              `json:"wait_ms"`
+			QueuePolicy   string            `json:"queue_policy"`
 			AutoSync      *bool             `json:"auto_sync"`
 			IncludeGit    bool              `json:"include_git"`
 			ExtraExcludes []string          `json:"extra_excludes"`
@@ -209,6 +230,7 @@ func registerExecTool(srv *Server, cli *client.Client) {
 			TimeoutSec:  args.TimeoutSec,
 			Exclusive:   args.Exclusive,
 			WaitMs:      waitMs,
+			QueuePolicy: args.QueuePolicy,
 		})
 		if err != nil {
 			return CallToolResult{}, err
@@ -227,7 +249,7 @@ func registerExecTool(srv *Server, cli *client.Client) {
 func registerJobLogsTool(srv *Server, cli *client.Client) {
 	srv.RegisterTool(ToolDef{
 		Name:        "mac_job_logs",
-		Description: "Poll a remote job's status and read incremental logs by byte offset or trailing line count.",
+		Description: "Poll a remote job's status (including queued jobs reporting status='queued' and queue_position) and read incremental logs by byte offset or trailing line count.",
 		InputSchema: objectSchema(map[string]any{
 			"job_id":     stringProp("Job ID returned by mac_exec."),
 			"offset":     intProp("Byte offset to read incrementally from."),
@@ -386,7 +408,8 @@ func registerSimRunTool(srv *Server, cli *client.Client) {
 		Name:        "mac_sim_run",
 		Description: "Boot an iOS Simulator headlessly (auto-selecting a booted or available iPhone if udid is omitted), optionally install a workspace .app, and launch bundle_id.",
 		InputSchema: objectSchema(map[string]any{
-			"udid":           stringProp("Target Simulator UDID. When omitted, prefers a Booted iPhone simulator or the first available iPhone."),
+			"udid":           stringProp("Target Simulator UDID. When omitted, auto-targets the leased simulator if lease_id is set, or prefers an unleased Booted/available iPhone."),
+			"lease_id":       stringProp("Optional hardware lease ID from mac_lease (auto-renews lease TTL and prevents 409 resource_leased conflicts)."),
 			"workspace_path": stringProp("Absolute Windows workspace path (required when app_path is provided)."),
 			"workspace_id":   stringProp("Optional override for the Mac workspace ID when app_path is provided."),
 			"app_path":       stringProp("Workspace-relative path to the .app bundle on Mac (e.g. DerivedData/Build/Products/Debug-iphonesimulator/MyApp.app)."),
@@ -401,6 +424,7 @@ func registerSimRunTool(srv *Server, cli *client.Client) {
 	}, func(ctx context.Context, raw json.RawMessage) (CallToolResult, error) {
 		var args struct {
 			UDID          string            `json:"udid"`
+			LeaseID       string            `json:"lease_id"`
 			WorkspacePath string            `json:"workspace_path"`
 			WorkspaceID   string            `json:"workspace_id"`
 			AppPath       string            `json:"app_path"`
@@ -411,6 +435,7 @@ func registerSimRunTool(srv *Server, cli *client.Client) {
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return toolErrorResult("invalid arguments: " + err.Error()), nil
 		}
+		ctx = client.WithLeaseID(ctx, args.LeaseID)
 		if strings.TrimSpace(args.BundleID) == "" {
 			return toolErrorResult("bundle_id is required"), nil
 		}
@@ -432,16 +457,20 @@ func registerSimRunTool(srv *Server, cli *client.Client) {
 		udid := strings.TrimSpace(args.UDID)
 		var chosenDevice *protocol.SimulatorDevice
 		if udid == "" {
-			devices, err := cli.SimList(ctx)
-			if err != nil {
-				return CallToolResult{}, err
+			if strings.TrimSpace(args.LeaseID) != "" {
+				udid = "booted"
+			} else {
+				devices, err := cli.SimList(ctx)
+				if err != nil {
+					return CallToolResult{}, err
+				}
+				chosen, err := selectUnleasedSimulator(ctx, cli, devices)
+				if err != nil {
+					return CallToolResult{}, err
+				}
+				udid = chosen.UDID
+				chosenDevice = &chosen
 			}
-			chosen, err := selectDefaultSimulator(devices)
-			if err != nil {
-				return CallToolResult{}, err
-			}
-			udid = chosen.UDID
-			chosenDevice = &chosen
 		}
 
 		if err := cli.SimBoot(ctx, udid); err != nil {
@@ -492,16 +521,19 @@ func registerSimControlTool(srv *Server, cli *client.Client) {
 			"action":    enumProp("Lifecycle action: 'boot', 'shutdown', or 'terminate'.", []string{"boot", "shutdown", "terminate"}),
 			"udid":      stringProp("Target Simulator UDID or 'booted'."),
 			"bundle_id": stringProp("App bundle ID (required when action='terminate')."),
+			"lease_id":  stringProp("Optional hardware lease ID from mac_lease (auto-renews lease TTL and prevents 409 resource_leased conflicts)."),
 		}, []string{"action", "udid"}),
 	}, func(ctx context.Context, raw json.RawMessage) (CallToolResult, error) {
 		var args struct {
 			Action   string `json:"action"`
 			UDID     string `json:"udid"`
 			BundleID string `json:"bundle_id"`
+			LeaseID  string `json:"lease_id"`
 		}
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return toolErrorResult("invalid arguments: " + err.Error()), nil
 		}
+		ctx = client.WithLeaseID(ctx, args.LeaseID)
 		udid := strings.TrimSpace(args.UDID)
 		if udid == "" {
 			return toolErrorResult("udid is required"), nil
@@ -548,6 +580,7 @@ func registerSimScreenshotTool(srv *Server, cli *client.Client) {
 		Description: "Capture a PNG screenshot from an iOS Simulator (returning an MCP image block and optionally saving to a guarded Windows path).",
 		InputSchema: objectSchema(map[string]any{
 			"udid":           stringProp("Target Simulator UDID (defaults to 'booted')."),
+			"lease_id":       stringProp("Optional hardware lease ID from mac_lease (auto-renews lease TTL and targets leased simulator when udid is 'booted')."),
 			"save_to":        stringProp("Optional local Windows path to save the PNG (must be inside workspace_path or allowed_output_dirs)."),
 			"workspace_path": stringProp("Absolute Windows workspace path (required when save_to is provided)."),
 			"overwrite":      boolProp("Allow overwriting an existing file at save_to (default false)."),
@@ -555,6 +588,7 @@ func registerSimScreenshotTool(srv *Server, cli *client.Client) {
 	}, func(ctx context.Context, raw json.RawMessage) (CallToolResult, error) {
 		var args struct {
 			UDID          string `json:"udid"`
+			LeaseID       string `json:"lease_id"`
 			SaveTo        string `json:"save_to"`
 			WorkspacePath string `json:"workspace_path"`
 			Overwrite     bool   `json:"overwrite"`
@@ -562,6 +596,7 @@ func registerSimScreenshotTool(srv *Server, cli *client.Client) {
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return toolErrorResult("invalid arguments: " + err.Error()), nil
 		}
+		ctx = client.WithLeaseID(ctx, args.LeaseID)
 
 		udid := strings.TrimSpace(args.UDID)
 		if udid == "" {
@@ -599,6 +634,7 @@ func registerSimLogsTool(srv *Server, cli *client.Client) {
 		Description: "Fetch recent iOS Simulator unified console logs and matching crash report summaries.",
 		InputSchema: objectSchema(map[string]any{
 			"udid":         stringProp("Target Simulator UDID (defaults to 'booted')."),
+			"lease_id":     stringProp("Optional hardware lease ID from mac_lease (auto-renews lease TTL and targets leased simulator when udid is 'booted')."),
 			"last":         stringProp("Duration passed to `log show --last` (e.g. '2m', '5m', '1h'; defaults to '5m')."),
 			"bundle_id":    stringProp("Optional app bundle ID filter for logs and crash reports."),
 			"process_name": stringProp("Optional process name filter for logs and crash reports."),
@@ -606,6 +642,7 @@ func registerSimLogsTool(srv *Server, cli *client.Client) {
 	}, func(ctx context.Context, raw json.RawMessage) (CallToolResult, error) {
 		var args struct {
 			UDID        string `json:"udid"`
+			LeaseID     string `json:"lease_id"`
 			Last        string `json:"last"`
 			BundleID    string `json:"bundle_id"`
 			ProcessName string `json:"process_name"`
@@ -613,6 +650,7 @@ func registerSimLogsTool(srv *Server, cli *client.Client) {
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return toolErrorResult("invalid arguments: " + err.Error()), nil
 		}
+		ctx = client.WithLeaseID(ctx, args.LeaseID)
 		udid := strings.TrimSpace(args.UDID)
 		if udid == "" {
 			udid = "booted"
@@ -711,6 +749,9 @@ func toolErrorResult(msg string) CallToolResult {
 func clientErrorResult(err error) CallToolResult {
 	var httpErr *client.HTTPError
 	if errors.As(err, &httpErr) {
+		if structured, ok := formatV3HTTPError(httpErr); ok {
+			return toolErrorResult(structured)
+		}
 		if structured, ok := formatV2HTTPError(httpErr); ok {
 			return toolErrorResult(structured)
 		}

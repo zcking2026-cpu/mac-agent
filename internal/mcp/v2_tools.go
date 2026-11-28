@@ -49,16 +49,18 @@ func registerEnvInstallTool(srv *Server, cli *client.Client) {
 			"manager":     enumProp("Package manager or provisioning tool.", []string{"brew", "rustup", "xcode", "pipx", "simctl"}),
 			"action":      stringProp("Optional manager action: brew ('install'|'upgrade'|'tap', default 'install'), rustup ('target_add'|'add'), xcode ('download_platform'), pipx ('install'), simctl ('create'|'runtime_list')."),
 			"packages":    stringArrayProp("Packages, targets, Xcode platforms (iOS/macOS/visionOS/watchOS), or simctl arguments. Omit for simctl action='runtime_list'."),
-			"wait_ms":     intProp("Milliseconds to wait before returning a running job_id (default 15000, max 30000)."),
-			"timeout_sec": intProp("Install timeout in seconds (default 1800, max 3600)."),
+			"wait_ms":      intProp("Milliseconds to wait before returning a running job_id (default 15000, max 30000)."),
+			"timeout_sec":  intProp("Install timeout in seconds (default 1800, max 3600)."),
+			"queue_policy": enumProp("Global build concurrency queue policy: 'auto' (default), 'wait', or 'fail_fast'.", []string{"auto", "wait", "fail_fast"}),
 		}, []string{"manager"}),
 	}, func(ctx context.Context, raw json.RawMessage) (CallToolResult, error) {
 		var args struct {
-			Manager    string   `json:"manager"`
-			Action     string   `json:"action"`
-			Packages   []string `json:"packages"`
-			WaitMs     *int     `json:"wait_ms"`
-			TimeoutSec int      `json:"timeout_sec"`
+			Manager     string   `json:"manager"`
+			Action      string   `json:"action"`
+			Packages    []string `json:"packages"`
+			WaitMs      *int     `json:"wait_ms"`
+			TimeoutSec  int      `json:"timeout_sec"`
+			QueuePolicy string   `json:"queue_policy"`
 		}
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return toolErrorResult("invalid arguments: " + err.Error()), nil
@@ -71,11 +73,12 @@ func registerEnvInstallTool(srv *Server, cli *client.Client) {
 			waitMs = *args.WaitMs
 		}
 		info, err := cli.EnvInstall(ctx, protocol.EnvInstallRequest{
-			Manager:    args.Manager,
-			Action:     args.Action,
-			Packages:   args.Packages,
-			WaitMs:     waitMs,
-			TimeoutSec: args.TimeoutSec,
+			Manager:     args.Manager,
+			Action:      args.Action,
+			Packages:    args.Packages,
+			WaitMs:      waitMs,
+			TimeoutSec:  args.TimeoutSec,
+			QueuePolicy: args.QueuePolicy,
 		})
 		if err != nil {
 			return CallToolResult{}, err
@@ -141,6 +144,7 @@ func registerSimUITool(srv *Server, cli *client.Client) {
 		Description: "Interact with an iOS Simulator UI via AXe: read accessibility tree (describe_ui), tap by id/label/value/coordinates, swipe, type Unicode text, or press hardware buttons.",
 		InputSchema: objectSchema(map[string]any{
 			"udid":         stringProp("Target Simulator UDID (defaults to 'booted')."),
+			"lease_id":     stringProp("Optional hardware lease ID from mac_lease (auto-renews lease TTL and prevents 409 resource_leased conflicts)."),
 			"action":       enumProp("UI action to perform.", []string{"describe_ui", "tap", "swipe", "type", "button"}),
 			"id":           stringProp("Accessibility identifier target for action='tap'."),
 			"label":        stringProp("Accessibility label target for action='tap'."),
@@ -160,6 +164,7 @@ func registerSimUITool(srv *Server, cli *client.Client) {
 	}, func(ctx context.Context, raw json.RawMessage) (CallToolResult, error) {
 		var args struct {
 			UDID        string   `json:"udid"`
+			LeaseID     string   `json:"lease_id"`
 			Action      string   `json:"action"`
 			ID          string   `json:"id"`
 			Label       string   `json:"label"`
@@ -179,6 +184,7 @@ func registerSimUITool(srv *Server, cli *client.Client) {
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return toolErrorResult("invalid arguments: " + err.Error()), nil
 		}
+		ctx = client.WithLeaseID(ctx, args.LeaseID)
 		udid := defaultBootedUDID(args.UDID)
 		if strings.TrimSpace(args.Action) == "" {
 			return toolErrorResult("action is required"), nil
@@ -212,9 +218,10 @@ func registerSimDebugTool(srv *Server, cli *client.Client) {
 		Name:        "mac_sim_debug",
 		Description: "Run native xcrun simctl debugging actions on an iOS Simulator: open deep-link URLs, simulate push notifications, grant/revoke/reset privacy permissions, toggle light/dark appearance, set clipboard, or simulate GPS location.",
 		InputSchema: objectSchema(map[string]any{
-			"udid":   stringProp("Target Simulator UDID (defaults to 'booted')."),
-			"action": enumProp("Debug action to perform.", []string{"openurl", "push", "privacy", "appearance", "pbcopy", "location"}),
-			"url":    stringProp("URL or deep link to open for action='openurl'."),
+			"udid":     stringProp("Target Simulator UDID (defaults to 'booted')."),
+			"lease_id": stringProp("Optional hardware lease ID from mac_lease (auto-renews lease TTL and prevents 409 resource_leased conflicts)."),
+			"action":   enumProp("Debug action to perform.", []string{"openurl", "push", "privacy", "appearance", "pbcopy", "location"}),
+			"url":      stringProp("URL or deep link to open for action='openurl'."),
 			"bundle_id": stringProp("App bundle ID (required for action='push', optional for action='privacy')."),
 			"payload": objectProp("JSON push notification payload object (e.g. {'aps': {'alert': 'Hi'}}) for action='push'."),
 			"privacy_action": enumProp("Permission operation for action='privacy'.", []string{"grant", "revoke", "reset"}),
@@ -231,6 +238,7 @@ func registerSimDebugTool(srv *Server, cli *client.Client) {
 	}, func(ctx context.Context, raw json.RawMessage) (CallToolResult, error) {
 		var args struct {
 			UDID           string         `json:"udid"`
+			LeaseID        string         `json:"lease_id"`
 			Action         string         `json:"action"`
 			URL            string         `json:"url"`
 			BundleID       string         `json:"bundle_id"`
@@ -246,6 +254,7 @@ func registerSimDebugTool(srv *Server, cli *client.Client) {
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return toolErrorResult("invalid arguments: " + err.Error()), nil
 		}
+		ctx = client.WithLeaseID(ctx, args.LeaseID)
 		udid := defaultBootedUDID(args.UDID)
 		if strings.TrimSpace(args.Action) == "" {
 			return toolErrorResult("action is required"), nil
@@ -277,6 +286,7 @@ func registerSimRecordTool(srv *Server, cli *client.Client) {
 		InputSchema: objectSchema(map[string]any{
 			"action":           enumProp("Recording operation to perform.", []string{"start", "stop", "status", "pull", "frames"}),
 			"udid":             stringProp("Target Simulator UDID for action='start' (defaults to 'booted')."),
+			"lease_id":         stringProp("Optional hardware lease ID from mac_lease (required for 'start'/'stop' when simulator is leased)."),
 			"max_duration_sec": intProp("Maximum recording duration in seconds for action='start' (default 120, max 600)."),
 			"recording_id":     stringProp("Recording ID returned by action='start' (required for 'stop', 'status', 'pull', 'frames')."),
 			"workspace_path":   stringProp("Absolute Windows workspace path (required for action='pull')."),
@@ -289,6 +299,7 @@ func registerSimRecordTool(srv *Server, cli *client.Client) {
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return toolErrorResult("invalid arguments: " + err.Error()), nil
 		}
+		ctx = client.WithLeaseID(ctx, args.LeaseID)
 		action := strings.ToLower(strings.TrimSpace(args.Action))
 		if action == "start" {
 			info, err := cli.SimRecordStart(ctx, defaultBootedUDID(args.UDID), args.MaxDurationSec)
@@ -308,6 +319,7 @@ func registerDeviceTool(srv *Server, cli *client.Client) {
 		InputSchema: objectSchema(map[string]any{
 			"action":             enumProp("Device operation to perform.", []string{"list", "install", "launch", "terminate", "copy_from", "screenshot"}),
 			"device_id":          stringProp("Device identifier or UDID from action='list' (required for all actions except 'list')."),
+			"lease_id":           stringProp("Optional hardware lease ID from mac_lease (auto-renews lease TTL and prevents 409 resource_leased conflicts)."),
 			"workspace_path":     stringProp("Absolute Windows workspace path (required for 'install', 'copy_from', and 'screenshot' when save_to is set)."),
 			"workspace_id":       stringProp("Optional override for the Mac workspace ID."),
 			"app_path":           stringProp("Workspace-relative path to the signed .app or .ipa bundle on Mac for action='install'."),
@@ -328,6 +340,7 @@ func registerDeviceTool(srv *Server, cli *client.Client) {
 		var args struct {
 			Action            string            `json:"action"`
 			DeviceID          string            `json:"device_id"`
+			LeaseID           string            `json:"lease_id"`
 			WorkspacePath     string            `json:"workspace_path"`
 			WorkspaceID       string            `json:"workspace_id"`
 			AppPath           string            `json:"app_path"`
@@ -347,6 +360,7 @@ func registerDeviceTool(srv *Server, cli *client.Client) {
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return toolErrorResult("invalid arguments: " + err.Error()), nil
 		}
+		ctx = client.WithLeaseID(ctx, args.LeaseID)
 
 		action := strings.ToLower(strings.TrimSpace(args.Action))
 		if action == "list" {
@@ -520,6 +534,7 @@ func registerDesktopCaptureTool(srv *Server, cli *client.Client) {
 		Description: "List on-screen macOS windows, capture display or window screenshots as MCP images, and record macOS desktop/window MP4 videos (for Tauri or native macOS apps when the screen is unlocked).",
 		InputSchema: objectSchema(map[string]any{
 			"action":           enumProp("Desktop capture operation to perform.", []string{"windows", "screenshot", "record_start", "record_stop", "record_status", "record_pull", "record_frames"}),
+			"lease_id":         stringProp("Optional hardware lease ID from mac_lease (auto-renews lease TTL and required for mutating/recording actions when desktop is leased)."),
 			"app_name":         stringProp("Optional case-insensitive app name filter for action='windows'."),
 			"bundle_id":        stringProp("Optional case-insensitive bundle ID filter for action='windows'."),
 			"window_id":        intProp("Target window ID from action='windows' for 'screenshot' or 'record_start' (mutually exclusive with display)."),
@@ -534,6 +549,7 @@ func registerDesktopCaptureTool(srv *Server, cli *client.Client) {
 	}, func(ctx context.Context, raw json.RawMessage) (CallToolResult, error) {
 		var args struct {
 			Action         string `json:"action"`
+			LeaseID        string `json:"lease_id"`
 			AppName        string `json:"app_name"`
 			BundleID       string `json:"bundle_id"`
 			WindowID       int    `json:"window_id"`
@@ -548,6 +564,7 @@ func registerDesktopCaptureTool(srv *Server, cli *client.Client) {
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return toolErrorResult("invalid arguments: " + err.Error()), nil
 		}
+		ctx = client.WithLeaseID(ctx, args.LeaseID)
 
 		action := strings.ToLower(strings.TrimSpace(args.Action))
 		switch action {
@@ -614,6 +631,7 @@ func registerDesktopControlTool(srv *Server, cli *client.Client) {
 		Description: "Inspect macOS app Accessibility UI trees and automate desktop app lifecycle or mouse/keyboard events (requires unlocked Mac display and Accessibility TCC for UI tree and input actions).",
 		InputSchema: objectSchema(map[string]any{
 			"action":      enumProp("Desktop control action to perform.", []string{"ui_tree", "activate", "launch", "quit", "click", "double_click", "right_click", "move", "drag", "scroll", "type", "hotkey"}),
+			"lease_id":    stringProp("Optional hardware lease ID from mac_lease (auto-renews lease TTL and prevents 409 resource_leased conflicts)."),
 			"pid":         intProp("Target process PID (for 'ui_tree', 'activate', 'quit')."),
 			"bundle_id":   stringProp("Target app bundle ID (for 'ui_tree', 'activate', 'launch', 'quit')."),
 			"app_name":    stringProp("Target app name (for 'ui_tree', 'activate', 'launch', 'quit')."),
@@ -632,6 +650,7 @@ func registerDesktopControlTool(srv *Server, cli *client.Client) {
 	}, func(ctx context.Context, raw json.RawMessage) (CallToolResult, error) {
 		var args struct {
 			Action     string   `json:"action"`
+			LeaseID    string   `json:"lease_id"`
 			PID        int      `json:"pid"`
 			BundleID   string   `json:"bundle_id"`
 			AppName    string   `json:"app_name"`
@@ -650,6 +669,7 @@ func registerDesktopControlTool(srv *Server, cli *client.Client) {
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return toolErrorResult("invalid arguments: " + err.Error()), nil
 		}
+		ctx = client.WithLeaseID(ctx, args.LeaseID)
 
 		action := strings.ToLower(strings.TrimSpace(args.Action))
 		if action == "" {
@@ -694,6 +714,7 @@ func registerDesktopControlTool(srv *Server, cli *client.Client) {
 type recordingToolArgs struct {
 	Action         string `json:"action"`
 	UDID           string `json:"udid"`
+	LeaseID        string `json:"lease_id"`
 	MaxDurationSec int    `json:"max_duration_sec"`
 	RecordingID    string `json:"recording_id"`
 	WorkspacePath  string `json:"workspace_path"`

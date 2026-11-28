@@ -468,10 +468,10 @@ func assertImageBlocksValid(t *testing.T, res CallToolResult, wantPNG []byte) {
 	}
 }
 
-func TestMCPListsAll21ToolsAndRoutesV2Tools(t *testing.T) {
+func TestMCPListsAll22ToolsAndRoutesV2Tools(t *testing.T) {
 	h := newV2MCPHarness(t)
 
-	// 1. tools/list returns exactly 21 unique mac_* tools.
+	// 1. tools/list returns exactly 22 unique mac_* tools.
 	listResps := runSession(t, h.srv, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 	if len(listResps) != 1 || listResps[0].Error != nil {
 		t.Fatalf("tools/list failed: %+v", listResps)
@@ -494,6 +494,7 @@ func TestMCPListsAll21ToolsAndRoutesV2Tools(t *testing.T) {
 		"mac_host_exec",
 		"mac_job_cancel",
 		"mac_job_logs",
+		"mac_lease",
 		"mac_signing",
 		"mac_sim_control",
 		"mac_sim_debug",
@@ -513,8 +514,8 @@ func TestMCPListsAll21ToolsAndRoutesV2Tools(t *testing.T) {
 		seen[tool.Name] = tool
 	}
 	sort.Strings(gotNames)
-	if len(gotNames) != 21 || len(seen) != 21 {
-		t.Fatalf("tool count = %d (unique=%d), want 21 (%v)", len(gotNames), len(seen), gotNames)
+	if len(gotNames) != 22 || len(seen) != 22 {
+		t.Fatalf("tool count = %d (unique=%d), want 22 (%v)", len(gotNames), len(seen), gotNames)
 	}
 	for i := range expectedTools {
 		if gotNames[i] != expectedTools[i] {

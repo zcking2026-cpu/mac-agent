@@ -15,9 +15,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/mac-agent/mac-agent/internal/config"
 	"github.com/mac-agent/mac-agent/internal/ignore"
+	"github.com/mac-agent/mac-agent/internal/lease"
 	"github.com/mac-agent/mac-agent/internal/protocol"
 	"github.com/mac-agent/mac-agent/internal/security"
 	"github.com/mac-agent/mac-agent/internal/syncer"
@@ -84,9 +86,11 @@ type SyncOptions struct {
 
 // Client is a typed HTTP(S) client for communicating with mac-agentd.
 type Client struct {
-	cfg        config.ClientConfig
-	baseURL    string
-	httpClient *http.Client
+	cfg           config.ClientConfig
+	baseURL       string
+	httpClient    *http.Client
+	leaseMu       sync.Mutex
+	trackedLeases map[string]struct{}
 }
 
 // New constructs a Client configured with TLS certificate fingerprint pinning when set.
@@ -101,9 +105,10 @@ func NewWithHTTPClient(cfg config.ClientConfig, hc *http.Client) *Client {
 		hc = security.NewPinnedHTTPClient(cfg.TLSFingerprint, 0)
 	}
 	return &Client{
-		cfg:        cfg,
-		baseURL:    strings.TrimRight(strings.TrimSpace(cfg.URL), "/"),
-		httpClient: hc,
+		cfg:           cfg,
+		baseURL:       strings.TrimRight(strings.TrimSpace(cfg.URL), "/"),
+		httpClient:    hc,
+		trackedLeases: make(map[string]struct{}),
 	}
 }
 
@@ -557,6 +562,9 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body io.Rea
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
+	}
+	if lid := leaseIDFromContext(ctx); lid != "" {
+		req.Header.Set(lease.HeaderName, lid)
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

@@ -1,0 +1,6 @@
+dist/
+*.exe
+*.log
+.DS_Store
+.superpowers/
+.worktrees/

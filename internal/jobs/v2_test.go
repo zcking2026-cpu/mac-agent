@@ -38,6 +38,22 @@ func TestCheckSudoBlockedCatchesEscalationWithoutFalsePositives(t *testing.T) {
 		{name: "argv env sudo", argv: []string{"env", "FOO=1", "sudo", "bar"}},
 		{name: "argv shell -c sudo", argv: []string{"/bin/sh", "-c", "echo ok && sudo id"}},
 		{name: "argv osascript admin privileges", argv: []string{"osascript", "-e", `do shell script "id" with administrator privileges`}},
+		{name: "argv /usr/bin/osascript admin privileges", argv: []string{"/usr/bin/osascript", "-e", `do shell script "id" with administrator privileges`}},
+		{name: "leading stdin redirection before sudo", command: "</dev/null sudo id"},
+		{name: "leading fd stderr redirection before sudo", command: "2>/dev/null sudo id"},
+		{name: "leading stdout redirection with space before sudo", command: "> /tmp/out sudo id"},
+		{name: "leading 2>&1 redirection before sudo", command: "2>&1 sudo id"},
+		{name: "leading &>/dev/null redirection before sudo", command: "&>/dev/null sudo id"},
+		{name: "zsh -o noglob -c sudo", command: `zsh -o noglob -c "sudo id"`},
+		{name: "zsh +o noglob -lc sudo", command: `zsh +o noglob -lc "sudo id"`},
+		{name: "bash -O extglob -c sudo", command: `bash -O extglob -c "sudo id"`},
+		{name: "argv zsh -o noglob -c sudo", argv: []string{"zsh", "-o", "noglob", "-c", "sudo id"}},
+		{name: "argv bash -O extglob -c sudo", argv: []string{"bash", "-O", "extglob", "-c", "sudo id"}},
+		{name: "exec -a fake sudo", command: "exec -a fake sudo id"},
+		{name: "argv exec -a fake sudo", argv: []string{"exec", "-a", "fake", "sudo", "id"}},
+		{name: "env -P /usr/bin sudo", command: "env -P /usr/bin sudo id"},
+		{name: "argv env -P /usr/bin sudo", argv: []string{"env", "-P", "/usr/bin", "sudo", "id"}},
+		{name: "env -C /tmp sudo", command: "env -C /tmp sudo id"},
 	}
 
 	for _, tc := range blocked {
@@ -59,9 +75,12 @@ func TestCheckSudoBlockedCatchesEscalationWithoutFalsePositives(t *testing.T) {
 		{name: "issue substring", command: "echo issue"},
 		{name: "git status", command: "git status"},
 		{name: "echo sudo as argument", command: "echo sudo"},
+		{name: "redirection before benign command", command: "</dev/null 2>/dev/null echo ok"},
 		{name: "argv git status", argv: []string{"git", "status"}},
 		{name: "argv cargo result", argv: []string{"cargo", "test", "result"}},
 		{name: "argv grep pseudo", argv: []string{"grep", "pseudo", "README.md"}},
+		{name: "argv git commit message mentioning administrator privileges", argv: []string{"git", "commit", "-m", "mentions with administrator privileges"}},
+		{name: "argv echo mentioning administrator privileges", argv: []string{"echo", "mentions with administrator privileges"}},
 	}
 
 	for _, tc := range allowed {

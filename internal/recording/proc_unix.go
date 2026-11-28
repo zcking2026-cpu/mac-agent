@@ -73,3 +73,22 @@ func stopRecordingProcess(cmd *exec.Cmd, signalClose io.Closer, waitDone <-chan 
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
 	return true
 }
+
+// isExpectedInterruptExit reports whether err reflects a normal SIGINT or exit-130
+// termination after requesting a recording process to finalize and stop.
+func isExpectedInterruptExit(err error) bool {
+	if err == nil {
+		return false
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return false
+	}
+	if exitErr.ExitCode() == 130 {
+		return true
+	}
+	if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok {
+		return ws.Signaled() && ws.Signal() == syscall.SIGINT
+	}
+	return false
+}

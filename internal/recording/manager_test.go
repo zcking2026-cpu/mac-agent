@@ -53,7 +53,7 @@ func TestRecordingHelperProcess(t *testing.T) {
 	rest := args[sepIdx+2:]
 
 	switch mode {
-	case "record":
+	case "record", "record_exit130":
 		if len(rest) == 0 {
 			fmt.Fprintln(os.Stderr, "missing output file path")
 			os.Exit(2)
@@ -89,6 +89,13 @@ func TestRecordingHelperProcess(t *testing.T) {
 		}
 		_ = f.Sync()
 		_ = f.Close()
+		if mode == "record_exit130" {
+			os.Exit(130)
+		}
+	case "empty_exit0":
+		os.Exit(0)
+	case "exit130":
+		os.Exit(130)
 	case "fail":
 		fmt.Fprintln(os.Stderr, "simulated recorder failure")
 		os.Exit(7)
@@ -607,4 +614,76 @@ func TestRecordingWrappersFailureCleanupAndClamping(t *testing.T) {
 	defer func() { _, _ = mgr.Stop(context.Background(), deskRec.RecordingID) }()
 	waitForFileNonEmpty(t, mgr, simRec.RecordingID)
 	waitForFileNonEmpty(t, mgr, deskRec.RecordingID)
+}
+
+func TestRecordingInterruptExitAndEmptyOutputRegression(t *testing.T) {
+	stateDir := t.TempDir()
+	mgr := NewManager(stateDir, newHelperEnvStore(t), nil, 120, 20, 7)
+	ctx := context.Background()
+
+	// 1. Helper exiting with code 130 after writing finalized bytes on Stop -> RecordingStopped and downloadable.
+	rec130, err := mgr.StartCustom(ctx, "simulator", "sim-exit130", 30, os.Args[0], helperRecorderArgs("record_exit130"))
+	if err != nil {
+		t.Fatalf("StartCustom record_exit130 failed: %v", err)
+	}
+	waitForFileNonEmpty(t, mgr, rec130.RecordingID)
+
+	stopped130, err := mgr.Stop(ctx, rec130.RecordingID)
+	if err != nil {
+		t.Fatalf("Stop record_exit130 failed: %v", err)
+	}
+	if stopped130.Status != protocol.RecordingStopped {
+		t.Fatalf("stopped130.Status = %q, want %q (error=%q)", stopped130.Status, protocol.RecordingStopped, stopped130.Error)
+	}
+	if stopped130.SizeBytes <= 0 {
+		t.Fatalf("stopped130.SizeBytes = %d, want > 0", stopped130.SizeBytes)
+	}
+	mp4Path, fpInfo, err := mgr.FilePath(rec130.RecordingID)
+	if err != nil {
+		t.Fatalf("FilePath after exit-130 Stop failed: %v", err)
+	}
+	if fpInfo.Status != protocol.RecordingStopped {
+		t.Fatalf("fpInfo.Status = %q, want %q", fpInfo.Status, protocol.RecordingStopped)
+	}
+	raw, err := os.ReadFile(mp4Path)
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", mp4Path, err)
+	}
+	if !bytes.Contains(raw, []byte(helperHeaderBytes)) || !bytes.Contains(raw, []byte(helperFooterBytes)) {
+		t.Fatalf("mp4 %q missing header/footer bytes: %q", mp4Path, string(raw))
+	}
+
+	// 2. Helper exiting 0 with 0 bytes without Stop -> RecordingFailed and FilePath rejects download.
+	emptyRec, err := mgr.StartCustom(ctx, "desktop", "display-empty0", 30, os.Args[0], helperRecorderArgs("empty_exit0"))
+	if err != nil {
+		t.Fatalf("StartCustom empty_exit0 failed: %v", err)
+	}
+	termEmpty := waitForTerminalRecording(t, mgr, emptyRec.RecordingID)
+	if termEmpty.Status != protocol.RecordingFailed {
+		t.Fatalf("termEmpty.Status = %q, want %q (info=%+v)", termEmpty.Status, protocol.RecordingFailed, termEmpty)
+	}
+	if termEmpty.SizeBytes != 0 || !strings.Contains(termEmpty.Error, "empty") {
+		t.Fatalf("unexpected termEmpty metadata: %+v", termEmpty)
+	}
+	if _, _, err := mgr.FilePath(emptyRec.RecordingID); err == nil {
+		t.Fatalf("expected FilePath on 0-byte exit-0 recording to fail")
+	}
+
+	// 3. Direct isExpectedInterruptExit checks (exit 130 -> true, exit 7 -> false, nil/non-ExitError -> false).
+	if isExpectedInterruptExit(nil) {
+		t.Fatal("isExpectedInterruptExit(nil) = true, want false")
+	}
+	if isExpectedInterruptExit(errors.New("generic error")) {
+		t.Fatal("isExpectedInterruptExit(generic) = true, want false")
+	}
+	cmdFail := exec.Command(os.Args[0], helperRecorderArgs("fail")...)
+	cmdFail.Env = append(os.Environ(), helperEnvKey+"=1")
+	if err := cmdFail.Run(); err == nil || isExpectedInterruptExit(err) {
+		t.Fatalf("isExpectedInterruptExit(exit 7) unexpectedly true or nil err (err=%v)", err)
+	}
+	cmd130 := exec.Command(os.Args[0], helperRecorderArgs("exit130")...)
+	cmd130.Env = append(os.Environ(), helperEnvKey+"=1")
+	if err := cmd130.Run(); !isExpectedInterruptExit(err) {
+		t.Fatalf("isExpectedInterruptExit(exit 130) = false, want true (err=%v)", err)
+	}
 }

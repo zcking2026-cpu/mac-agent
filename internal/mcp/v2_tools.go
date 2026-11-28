@@ -149,7 +149,7 @@ func registerSimUITool(srv *Server, cli *client.Client) {
 			"y":            numberProp("Y coordinate in points (with x for action='tap', or optional point for action='describe_ui')."),
 			"count":        intProp("Optional tap count for action='tap'."),
 			"hold":         numberProp("Optional press-and-hold duration in seconds for action='tap'."),
-			"direction":    enumProp("Swipe direction for action='swipe'.", []string{"up", "down", "left", "right", "scroll-up", "scroll-down"}),
+			"direction":    enumProp("Swipe direction or AXe scroll preset for action='swipe'.", []string{"up", "down", "left", "right", "scroll-up", "scroll-down", "scroll-left", "scroll-right"}),
 			"inside_id":    stringProp("Optional container accessibility identifier for action='swipe'."),
 			"inside_label": stringProp("Optional container accessibility label for action='swipe'."),
 			"text":         stringProp("Text to type safely via stdin for action='type'."),

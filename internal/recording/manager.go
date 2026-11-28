@@ -587,13 +587,13 @@ func (m *Manager) superviseRecording(
 		if detail := errBuf.String(); detail != "" {
 			errMsg += ": " + detail
 		}
-	case waitErr != nil:
+	case waitErr != nil && !(stopIssued && isExpectedInterruptExit(waitErr)):
 		finalStatus = protocol.RecordingFailed
 		errMsg = waitErr.Error()
 		if detail := errBuf.String(); detail != "" {
 			errMsg += ": " + detail
 		}
-	case stopIssued && sizeBytes == 0:
+	case sizeBytes == 0:
 		finalStatus = protocol.RecordingFailed
 		errMsg = "recording output file is empty"
 	default:

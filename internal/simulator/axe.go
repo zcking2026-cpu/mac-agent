@@ -88,13 +88,15 @@ func missingAxeError() error {
 	}
 }
 
-var allowedSwipeDirections = map[string]struct{}{
-	"up":          {},
-	"down":        {},
-	"left":        {},
-	"right":       {},
-	"scroll-up":   {},
-	"scroll-down": {},
+var swipeDirectionToGesturePreset = map[string]string{
+	"up":           "scroll-up",
+	"down":         "scroll-down",
+	"left":         "scroll-left",
+	"right":        "scroll-right",
+	"scroll-up":    "scroll-up",
+	"scroll-down":  "scroll-down",
+	"scroll-left":  "scroll-left",
+	"scroll-right": "scroll-right",
 }
 
 var allowedAxeButtons = map[string]struct{}{
@@ -226,10 +228,11 @@ func buildAxeInvocation(udid string, req protocol.SimUIRequest) (axeInvocation, 
 		return axeInvocation{args: args}, nil
 
 	case "swipe":
-		if _, ok := allowedSwipeDirections[req.Direction]; !ok {
+		preset, ok := swipeDirectionToGesturePreset[req.Direction]
+		if !ok {
 			return axeInvocation{}, fmt.Errorf("simulator: invalid swipe direction %q", req.Direction)
 		}
-		args := []string{"swipe", req.Direction, "--udid", udid}
+		args := []string{"gesture", preset, "--udid", udid}
 		if req.InsideID != "" {
 			if err := validateCLIArg(req.InsideID, "inside_id"); err != nil {
 				return axeInvocation{}, err

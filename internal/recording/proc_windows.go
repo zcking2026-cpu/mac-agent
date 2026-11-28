@@ -3,6 +3,7 @@
 package recording
 
 import (
+	"errors"
 	"io"
 	"os/exec"
 	"strconv"
@@ -66,4 +67,17 @@ func stopRecordingProcess(cmd *exec.Cmd, signalClose io.Closer, waitDone <-chan 
 		_ = cmd.Process.Kill()
 	}
 	return true
+}
+
+// isExpectedInterruptExit reports whether err reflects exit code 130 (SIGINT convention)
+// after requesting a recording process to finalize and stop.
+func isExpectedInterruptExit(err error) bool {
+	if err == nil {
+		return false
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return false
+	}
+	return exitErr.ExitCode() == 130
 }

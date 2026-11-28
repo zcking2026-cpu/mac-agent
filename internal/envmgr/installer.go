@@ -13,6 +13,7 @@ import (
 	"github.com/mac-agent/mac-agent/internal/jobs"
 	"github.com/mac-agent/mac-agent/internal/protocol"
 	"github.com/mac-agent/mac-agent/internal/security"
+	"github.com/mac-agent/mac-agent/internal/simulator"
 )
 
 const (
@@ -275,14 +276,25 @@ func (i *Installer) buildInstallArgv(req protocol.EnvInstallRequest) ([]string, 
 		if err := validatePackagesList(req.Packages); err != nil {
 			return nil, err
 		}
-		if pipxBin := strings.TrimSpace(i.lookupBin("pipx")); pipxBin != "" {
+		if i.lookupBin != nil {
+			pipxBin := strings.TrimSpace(i.lookupBin("pipx"))
+			if pipxBin == "" {
+				return nil, &simulator.MissingDependencyError{
+					Dependency: "pipx",
+					Message:    `pipx is not installed; install pipx first via mac_env_install(manager="brew", packages=["pipx"]) (brew install pipx)`,
+					InstallHint: protocol.EnvInstallRequest{
+						Manager:  "brew",
+						Packages: []string{"pipx"},
+					},
+				}
+			}
 			argv := make([]string, 0, 2+len(req.Packages))
 			argv = append(argv, pipxBin, "install")
 			argv = append(argv, req.Packages...)
 			return argv, nil
 		}
-		argv := make([]string, 0, 5+len(req.Packages))
-		argv = append(argv, i.resolveTool("python3"), "-m", "pip", "install", "--user")
+		argv := make([]string, 0, 2+len(req.Packages))
+		argv = append(argv, i.resolveTool("pipx"), "install")
 		argv = append(argv, req.Packages...)
 		return argv, nil
 

@@ -119,7 +119,10 @@ func (s *server) handleEnvInstall(w http.ResponseWriter, r *http.Request) {
 
 	info, err := s.v2.Installer.Install(r.Context(), req)
 	if err != nil {
+		var missing *simulator.MissingDependencyError
 		switch {
+		case errors.As(err, &missing):
+			writeMissingDependencyError(w, missing.Dependency, missing.Error(), missing.InstallHint)
 		case errors.Is(err, envmgr.ErrEnvInstallDisabled):
 			writeAPIError(w, http.StatusForbidden, "forbidden", err.Error(), nil)
 		case errors.Is(err, jobs.ErrSudoBlocked):

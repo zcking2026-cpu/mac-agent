@@ -171,6 +171,12 @@ func TestHydrateEnvSetsUTF8AndMergesExtraPath(t *testing.T) {
 			t.Fatalf("PATH %q missing %q", gotPath, want)
 		}
 	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		wantLocalBin := filepath.Join(home, ".local", "bin")
+		if !strings.Contains(gotPath, wantLocalBin) {
+			t.Fatalf("PATH %q missing %q", gotPath, wantLocalBin)
+		}
+	}
 	for _, part := range filepath.SplitList(existingPath) {
 		if part == "" {
 			continue
@@ -220,7 +226,7 @@ func TestHydrateEnvSetsUTF8AndMergesExtraPath(t *testing.T) {
 	if mm["LANG"] != "en_US.UTF-8" || mm["LC_ALL"] != "en_US.UTF-8" {
 		t.Fatalf("locale not enforced: LANG=%q LC_ALL=%q", mm["LANG"], mm["LC_ALL"])
 	}
-	for _, want := range []string{"/extra/bin", "/Users/dev/.nvm/bin", "/opt/homebrew/bin", "/usr/local/bin", "/Users/dev/.cargo/bin", "/usr/bin"} {
+	for _, want := range []string{"/extra/bin", "/Users/dev/.nvm/bin", "/opt/homebrew/bin", "/usr/local/bin", "/Users/dev/.cargo/bin", "/Users/dev/.local/bin", "/usr/bin"} {
 		if !strings.Contains(mm["PATH"], want) {
 			t.Fatalf("merged PATH %q missing %q", mm["PATH"], want)
 		}

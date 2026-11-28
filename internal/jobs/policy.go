@@ -49,23 +49,12 @@ var shellPrefixKeywords = map[string]struct{}{
 // false-positiving on normal words such as "pseudo", "result", or "issue".
 func CheckSudoBlocked(command string, argv []string) error {
 	if len(argv) > 0 {
-		if containsAdminPrivileges(strings.Join(argv, " ")) {
-			return ErrSudoBlocked
-		}
-		for _, a := range argv {
-			if containsAdminPrivileges(a) {
-				return ErrSudoBlocked
-			}
-		}
 		if err := checkArgvTokens(argv, 0); err != nil {
 			return err
 		}
 	}
 
 	if strings.TrimSpace(command) != "" {
-		if containsAdminPrivileges(command) {
-			return ErrSudoBlocked
-		}
 		if err := checkShellCommand(command, 0); err != nil {
 			return err
 		}
@@ -96,21 +85,21 @@ func checkShellCommand(command string, depth int) error {
 		}
 	}
 
-	var segment []string
+	var segment []shellToken
 	flush := func() error {
 		if len(segment) == 0 {
 			return nil
 		}
-		for len(segment) > 0 {
-			if _, isKW := shellPrefixKeywords[segment[0]]; isKW {
-				segment = segment[1:]
+		cleaned := stripRedirections(segment)
+		segment = segment[:0]
+		for len(cleaned) > 0 {
+			if _, isKW := shellPrefixKeywords[cleaned[0]]; isKW {
+				cleaned = cleaned[1:]
 				continue
 			}
 			break
 		}
-		err := checkArgvTokens(segment, depth)
-		segment = segment[:0]
-		return err
+		return checkArgvTokens(cleaned, depth)
 	}
 
 	for _, tok := range tokens {
@@ -120,9 +109,23 @@ func checkShellCommand(command string, depth int) error {
 			}
 			continue
 		}
-		segment = append(segment, tok.val)
+		segment = append(segment, tok)
 	}
 	return flush()
+}
+
+func stripRedirections(tokens []shellToken) []string {
+	out := make([]string, 0, len(tokens))
+	for i := 0; i < len(tokens); i++ {
+		if tokens[i].isRedir {
+			if i+1 < len(tokens) && !tokens[i+1].isRedir {
+				i++
+			}
+			continue
+		}
+		out = append(out, tokens[i].val)
+	}
+	return out
 }
 
 func checkArgvTokens(tokens []string, depth int) error {
@@ -149,6 +152,18 @@ func checkArgvTokens(tokens []string, depth int) error {
 				return ErrSudoBlocked
 			}
 			continue
+		}
+
+		if base == "osascript" {
+			if containsAdminPrivileges(strings.Join(tokens[i:], " ")) {
+				return ErrSudoBlocked
+			}
+			for _, a := range tokens[i:] {
+				if containsAdminPrivileges(a) {
+					return ErrSudoBlocked
+				}
+			}
+			return nil
 		}
 
 		if base == "eval" && i+1 < len(tokens) {
@@ -181,9 +196,9 @@ func advancePastWrapper(base string, tokens []string, idx int, depth int) int {
 			if t == "--" {
 				return i + 1
 			}
-			if t == "-S" || strings.HasPrefix(t, "--split-string=") {
+			if t == "-S" || t == "--split-string" || strings.HasPrefix(t, "--split-string=") {
 				var script string
-				if t == "-S" {
+				if t == "-S" || t == "--split-string" {
 					if i+1 < len(tokens) {
 						script = tokens[i+1]
 						i += 2
@@ -199,8 +214,12 @@ func advancePastWrapper(base string, tokens []string, idx int, depth int) int {
 				}
 				continue
 			}
-			if t == "-u" || t == "-C" || t == "--unset" || t == "--chdir" {
-				i += 2
+			if isEnvArgTakingFlag(t) {
+				if i+1 < len(tokens) {
+					i += 2
+				} else {
+					i++
+				}
 				continue
 			}
 			if strings.HasPrefix(t, "-") && len(t) > 1 {
@@ -213,14 +232,38 @@ func advancePastWrapper(base string, tokens []string, idx int, depth int) int {
 			}
 			break
 		}
+	case "exec":
+		for i < len(tokens) {
+			t := tokens[i]
+			if t == "--" {
+				return i + 1
+			}
+			if t == "-a" || (strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && len(t) > 1 && strings.HasSuffix(t, "a")) {
+				if i+1 < len(tokens) {
+					i += 2
+				} else {
+					i++
+				}
+				continue
+			}
+			if strings.HasPrefix(t, "-") && len(t) > 1 {
+				i++
+				continue
+			}
+			break
+		}
 	case "nice":
 		for i < len(tokens) {
 			t := tokens[i]
 			if t == "--" {
 				return i + 1
 			}
-			if t == "-n" {
-				i += 2
+			if t == "-n" || t == "--adjustment" {
+				if i+1 < len(tokens) {
+					i += 2
+				} else {
+					i++
+				}
 				continue
 			}
 			if strings.HasPrefix(t, "-") && len(t) > 1 {
@@ -245,11 +288,42 @@ func advancePastWrapper(base string, tokens []string, idx int, depth int) int {
 	return i
 }
 
+func isEnvArgTakingFlag(t string) bool {
+	if t == "-u" || t == "-P" || t == "-C" || t == "--unset" || t == "--chdir" {
+		return true
+	}
+	if strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && len(t) > 1 {
+		last := t[len(t)-1]
+		return last == 'u' || last == 'P' || last == 'C'
+	}
+	return false
+}
+
+func isArgTakingShellOption(a string) bool {
+	if a == "-o" || a == "+o" || a == "-O" || a == "+O" || a == "--rcfile" || a == "--init-file" {
+		return true
+	}
+	if (strings.HasPrefix(a, "-") || strings.HasPrefix(a, "+")) && !strings.HasPrefix(a, "--") && len(a) > 1 {
+		if strings.ContainsRune(a[1:], 'c') {
+			return false
+		}
+		last := a[len(a)-1]
+		return last == 'o' || last == 'O'
+	}
+	return false
+}
+
 func extractNestedShellScript(args []string) (string, bool) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
 			return "", false
+		}
+		if isArgTakingShellOption(a) {
+			if i+1 < len(args) {
+				i++
+			}
+			continue
 		}
 		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'c') {
 			if i+1 < len(args) {
@@ -260,7 +334,7 @@ func extractNestedShellScript(args []string) (string, bool) {
 		if a == "--command" && i+1 < len(args) {
 			return args[i+1], true
 		}
-		if !strings.HasPrefix(a, "-") {
+		if !strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "+") {
 			return "", false
 		}
 	}
@@ -295,8 +369,21 @@ func isEnvAssignmentToken(tok string) bool {
 }
 
 type shellToken struct {
-	val  string
-	isOp bool
+	val     string
+	isOp    bool
+	isRedir bool
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func tokenizeShell(cmd string) ([]shellToken, []string) {
@@ -304,12 +391,14 @@ func tokenizeShell(cmd string) ([]shellToken, []string) {
 	var subShells []string
 	var cur strings.Builder
 	hasCur := false
+	curHasQuotes := false
 
 	flushWord := func() {
 		if hasCur {
 			tokens = append(tokens, shellToken{val: cur.String()})
 			cur.Reset()
 			hasCur = false
+			curHasQuotes = false
 		}
 	}
 
@@ -333,6 +422,7 @@ func tokenizeShell(cmd string) ([]shellToken, []string) {
 		if c == '\\' && i+1 < n {
 			cur.WriteByte(cmd[i+1])
 			hasCur = true
+			curHasQuotes = true
 			i++
 			continue
 		}
@@ -343,6 +433,7 @@ func tokenizeShell(cmd string) ([]shellToken, []string) {
 				subShells = append(subShells, inner)
 			}
 			hasCur = true
+			curHasQuotes = true
 			i = endIdx
 			continue
 		}
@@ -353,6 +444,7 @@ func tokenizeShell(cmd string) ([]shellToken, []string) {
 				subShells = append(subShells, inner)
 			}
 			hasCur = true
+			curHasQuotes = true
 			i = endIdx
 			continue
 		}
@@ -372,9 +464,11 @@ func tokenizeShell(cmd string) ([]shellToken, []string) {
 		case '\'':
 			inSingle = true
 			hasCur = true
+			curHasQuotes = true
 		case '"':
 			inDouble = true
 			hasCur = true
+			curHasQuotes = true
 		case ' ', '\t', '\r':
 			flushWord()
 		case '\n', ';', '(', ')', '{', '}':
@@ -385,6 +479,14 @@ func tokenizeShell(cmd string) ([]shellToken, []string) {
 			if i+1 < n && cmd[i+1] == '&' {
 				tokens = append(tokens, shellToken{val: "&&", isOp: true})
 				i++
+			} else if i+1 < n && cmd[i+1] == '>' {
+				if i+2 < n && cmd[i+2] == '>' {
+					tokens = append(tokens, shellToken{val: "&>>", isRedir: true})
+					i += 2
+				} else {
+					tokens = append(tokens, shellToken{val: "&>", isRedir: true})
+					i++
+				}
 			} else {
 				tokens = append(tokens, shellToken{val: "&", isOp: true})
 			}
@@ -396,6 +498,39 @@ func tokenizeShell(cmd string) ([]shellToken, []string) {
 			} else {
 				tokens = append(tokens, shellToken{val: "|", isOp: true})
 			}
+		case '<', '>':
+			fdPrefix := ""
+			if hasCur && !curHasQuotes && isAllDigits(cur.String()) {
+				fdPrefix = cur.String()
+				cur.Reset()
+				hasCur = false
+				curHasQuotes = false
+			} else {
+				flushWord()
+			}
+			op := string(c)
+			if c == '<' && i+1 < n {
+				switch cmd[i+1] {
+				case '>', '&':
+					op = cmd[i : i+2]
+					i++
+				case '<':
+					if i+2 < n && (cmd[i+2] == '<' || cmd[i+2] == '-') {
+						op = cmd[i : i+3]
+						i += 2
+					} else {
+						op = "<<"
+						i++
+					}
+				}
+			} else if c == '>' && i+1 < n {
+				switch cmd[i+1] {
+				case '>', '|', '&':
+					op = cmd[i : i+2]
+					i++
+				}
+			}
+			tokens = append(tokens, shellToken{val: fdPrefix + op, isRedir: true})
 		default:
 			cur.WriteByte(c)
 			hasCur = true

@@ -596,12 +596,6 @@ func TestInstallerArgvBuildersForAllManagers(t *testing.T) {
 			wantArgv:  []string{"/opt/bin/pipx", "install", "pymobiledevice3"},
 		},
 		{
-			name:      "pipx absent falls back to python3 -m pip install --user",
-			req:       protocol.EnvInstallRequest{Manager: "pipx", Packages: []string{"pymobiledevice3"}},
-			lookupBin: pipxMissing,
-			wantArgv:  []string{"/opt/bin/python3", "-m", "pip", "install", "--user", "pymobiledevice3"},
-		},
-		{
 			name:      "simctl create without runtime",
 			req:       protocol.EnvInstallRequest{Manager: "simctl", Action: "create", Packages: []string{"iPhone 16", "com.apple.CoreSimulator.SimDeviceType.iPhone-16"}},
 			lookupBin: allPresent,
@@ -633,6 +627,42 @@ func TestInstallerArgvBuildersForAllManagers(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("pipx absent returns clear brew install pipx dependency error", func(t *testing.T) {
+		inst := NewInstaller(config.DefaultDaemonConfig(), nil, nil, nil, pipxMissing)
+		_, err := inst.buildInstallArgv(protocol.EnvInstallRequest{
+			Manager:  "pipx",
+			Packages: []string{"pymobiledevice3"},
+		})
+		if !errors.Is(err, simulator.ErrMissingDependency) {
+			t.Fatalf("expected simulator.ErrMissingDependency, got %v", err)
+		}
+		var depErr *simulator.MissingDependencyError
+		if !errors.As(err, &depErr) {
+			t.Fatalf("expected *simulator.MissingDependencyError, got %T", err)
+		}
+		if depErr.Dependency != "pipx" || depErr.InstallHint.Manager != "brew" || !reflect.DeepEqual(depErr.InstallHint.Packages, []string{"pipx"}) {
+			t.Fatalf("unexpected MissingDependencyError: %+v", depErr)
+		}
+		if !strings.Contains(err.Error(), "brew") || !strings.Contains(err.Error(), "pipx") {
+			t.Fatalf("expected actionable brew install pipx guidance, got %q", err.Error())
+		}
+	})
+
+	t.Run("nil lookupBin does not panic and avoids pip install --user", func(t *testing.T) {
+		inst := &Installer{cfg: config.DefaultDaemonConfig()}
+		got, err := inst.buildInstallArgv(protocol.EnvInstallRequest{
+			Manager:  "pipx",
+			Packages: []string{"pymobiledevice3"},
+		})
+		if err != nil {
+			t.Fatalf("unexpected err with nil lookupBin: %v", err)
+		}
+		want := []string{"pipx", "install", "pymobiledevice3"}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
 }
 
 func TestDoctorHealthyEnvAndEdgeCases(t *testing.T) {
@@ -762,18 +792,119 @@ func TestInstallerDefaultLookupBinUsesEnvStorePath(t *testing.T) {
 		t.Fatalf("got %v, want %v", gotPresent, wantPresent)
 	}
 
-	// Clearing PATH triggers fallback to python3 -m pip install --user.
+	// Clearing PATH triggers MissingDependencyError recommending brew install pipx instead of PEP 668 pip install --user.
 	store.SetForTest([]string{"PATH=" + t.TempDir()})
-	gotFallback, err := inst.buildInstallArgv(protocol.EnvInstallRequest{
+	_, err = inst.buildInstallArgv(protocol.EnvInstallRequest{
 		Manager:  "pipx",
 		Packages: []string{"pymobiledevice3"},
 	})
-	if err != nil {
-		t.Fatalf("buildInstallArgv pipx fallback err = %v", err)
+	if !errors.Is(err, simulator.ErrMissingDependency) {
+		t.Fatalf("buildInstallArgv with missing pipx err = %v, want simulator.ErrMissingDependency", err)
 	}
-	wantFallback := []string{"python3", "-m", "pip", "install", "--user", "pymobiledevice3"}
-	if !reflect.DeepEqual(gotFallback, wantFallback) {
-		t.Fatalf("got %v, want %v", gotFallback, wantFallback)
+	var depErr *simulator.MissingDependencyError
+	if !errors.As(err, &depErr) || depErr.Dependency != "pipx" ||
+		depErr.InstallHint.Manager != "brew" || !reflect.DeepEqual(depErr.InstallHint.Packages, []string{"pipx"}) {
+		t.Fatalf("unexpected MissingDependencyError: %+v", depErr)
+	}
+}
+
+func TestDoctorSigningIssuePriority(t *testing.T) {
+	baseCfg := config.DefaultDaemonConfig()
+	baseCfg.WorkspaceRoot = t.TempDir()
+	healthyRunner := &mockCommandRunner{
+		handler: func(name string, args ...string) ([]byte, []byte, error) {
+			return nil, nil, nil
+		},
+	}
+
+	cases := []struct {
+		name              string
+		summary           protocol.EnvSigningSummary
+		wantSeverity      string
+		wantMsgContains   string
+		wantManualImport  bool
+		wantNoSigningIss  bool
+	}{
+		{
+			name: "missing build keychain",
+			summary: protocol.EnvSigningSummary{
+				BuildKeychainExists:          false,
+				BuildKeychainUnlocked:        false,
+				BuildKeychainIdentitiesCount: 0,
+			},
+			wantSeverity:     "info",
+			wantMsgContains:  "create_keychain",
+			wantManualImport: true,
+		},
+		{
+			name: "locked build keychain with 0 reported identities recommends unlock_keychain NOT import-cert",
+			summary: protocol.EnvSigningSummary{
+				BuildKeychainExists:          true,
+				BuildKeychainUnlocked:        false,
+				BuildKeychainIdentitiesCount: 0,
+			},
+			wantSeverity:     "warning",
+			wantMsgContains:  "unlock_keychain",
+			wantManualImport: false,
+		},
+		{
+			name: "unlocked build keychain with 0 identities recommends import-cert",
+			summary: protocol.EnvSigningSummary{
+				BuildKeychainExists:          true,
+				BuildKeychainUnlocked:        true,
+				BuildKeychainIdentitiesCount: 0,
+			},
+			wantSeverity:     "warning",
+			wantMsgContains:  "no code-signing identities",
+			wantManualImport: true,
+		},
+		{
+			name: "unlocked build keychain with identities produces no signing issue",
+			summary: protocol.EnvSigningSummary{
+				BuildKeychainExists:          true,
+				BuildKeychainUnlocked:        true,
+				BuildKeychainIdentitiesCount: 1,
+			},
+			wantNoSigningIss: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := NewDoctor(
+				baseCfg,
+				nil,
+				healthyRunner,
+				nil,
+				nil,
+				nil,
+				func(context.Context) protocol.EnvSigningSummary { return tc.summary },
+			)
+			doc.DiskFreeFn = func(string) uint64 { return 100 << 30 }
+			doc.LaunchAgentFn = func(context.Context) string { return "loaded" }
+
+			resp := doc.Inspect(context.Background())
+			iss, ok := findIssue(resp.Issues, "signing")
+			if tc.wantNoSigningIss {
+				if ok {
+					t.Fatalf("expected no signing issue, got %+v", iss)
+				}
+				return
+			}
+			if !ok {
+				t.Fatalf("expected signing issue, got none (all issues=%+v)", resp.Issues)
+			}
+			if iss.Severity != tc.wantSeverity {
+				t.Errorf("Severity = %q, want %q", iss.Severity, tc.wantSeverity)
+			}
+			if !strings.Contains(iss.Message, tc.wantMsgContains) {
+				t.Errorf("Message = %q, want substring %q", iss.Message, tc.wantMsgContains)
+			}
+			hasImport := strings.Contains(iss.ManualCommand, "import-cert")
+			if hasImport != tc.wantManualImport {
+				t.Errorf("ManualCommand = %q (hasImport=%v), wantManualImport=%v", iss.ManualCommand, hasImport, tc.wantManualImport)
+			}
+		})
 	}
 }
 

@@ -255,32 +255,44 @@ func TestAxeAllActionsAndValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("swipe allowlisted directions and inside selectors", func(t *testing.T) {
-		directions := []string{"up", "down", "left", "right", "scroll-up", "scroll-down"}
-		for _, dir := range directions {
+	t.Run("swipe allowlisted directions map to axe gesture presets and inside selectors", func(t *testing.T) {
+		cases := []struct {
+			dir         string
+			wantPreset  string
+			insideID    string
+			insideLabel string
+		}{
+			{dir: "up", wantPreset: "scroll-up"},
+			{dir: "down", wantPreset: "scroll-down"},
+			{dir: "left", wantPreset: "scroll-left"},
+			{dir: "right", wantPreset: "scroll-right"},
+			{dir: "scroll-up", wantPreset: "scroll-up", insideLabel: "Feed"},
+			{dir: "scroll-down", wantPreset: "scroll-down", insideID: "feed_list"},
+			{dir: "scroll-left", wantPreset: "scroll-left", insideID: "carousel"},
+			{dir: "scroll-right", wantPreset: "scroll-right", insideLabel: "Gallery"},
+		}
+		for _, tc := range cases {
 			runner := &mockStdinRunner{}
 			drv := NewExecSimUIDriver(runner, func(string) string { return axePath })
 			req := protocol.SimUIRequest{
-				Action:    "swipe",
-				Direction: dir,
-			}
-			if dir == "scroll-down" {
-				req.InsideID = "feed_list"
-			} else if dir == "scroll-up" {
-				req.InsideLabel = "Feed"
+				Action:      "swipe",
+				Direction:   tc.dir,
+				InsideID:    tc.insideID,
+				InsideLabel: tc.insideLabel,
 			}
 			_, err := drv.Execute(context.Background(), udid, req)
 			if err != nil {
-				t.Fatalf("Execute swipe %q returned error: %v", dir, err)
+				t.Fatalf("Execute swipe %q returned error: %v", tc.dir, err)
 			}
-			want := []string{"swipe", dir, "--udid", udid}
-			if dir == "scroll-down" {
-				want = append(want, "--inside-id", "feed_list")
-			} else if dir == "scroll-up" {
-				want = append(want, "--inside-label", "Feed")
+			want := []string{"gesture", tc.wantPreset, "--udid", udid}
+			if tc.insideID != "" {
+				want = append(want, "--inside-id", tc.insideID)
+			}
+			if tc.insideLabel != "" {
+				want = append(want, "--inside-label", tc.insideLabel)
 			}
 			if !reflect.DeepEqual(runner.calls[0].args, want) {
-				t.Errorf("direction %q args = %v, want %v", dir, runner.calls[0].args, want)
+				t.Errorf("direction %q args = %v, want %v", tc.dir, runner.calls[0].args, want)
 			}
 		}
 	})

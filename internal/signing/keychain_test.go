@@ -198,6 +198,87 @@ Valid identities only
 	if status2.ManualImportCommand != "" {
 		t.Errorf("expected empty ManualImportCommand when build keychain has identities, got %q", status2.ManualImportCommand)
 	}
+
+	// Phase 3a: locked build keychain where find-identity fails -> Status succeeds with Exists=true, Unlocked=false, ManualImportCommand="".
+	runnerLockedFail := &mockRunner{
+		handler: func(call recordedCall) ([]byte, []byte, error) {
+			switch {
+			case reflect.DeepEqual(call.args, []string{"find-identity", "-v", "-p", "codesigning"}):
+				return []byte(defaultFindIdentityOutput), nil, nil
+			case reflect.DeepEqual(call.args, []string{"show-keychain-info", kcPath}):
+				return nil, []byte("security: SecKeychainGetSettings " + kcPath + ": User interaction is not allowed."), errors.New("exit status 36")
+			case reflect.DeepEqual(call.args, []string{"find-identity", "-v", "-p", "codesigning", kcPath}):
+				return nil, []byte("security: CSSMERR_CSP_NO_USER_INTERACTION"), errors.New("exit status 36")
+			default:
+				return nil, nil, fmt.Errorf("unexpected args: %v", call.args)
+			}
+		},
+	}
+	mgrLockedFail := NewExecManager(configDir, stateDir, runnerLockedFail, nil, []string{profileDir})
+	status3a, err := mgrLockedFail.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status(locked keychain, find-identity fails) unexpectedly failed: %v", err)
+	}
+	if !status3a.BuildKeychainExists || status3a.BuildKeychainUnlocked {
+		t.Errorf("expected Exists=true, Unlocked=false, got exists=%v unlocked=%v", status3a.BuildKeychainExists, status3a.BuildKeychainUnlocked)
+	}
+	if status3a.ManualImportCommand != "" {
+		t.Errorf("expected empty ManualImportCommand when build keychain is locked, got %q", status3a.ManualImportCommand)
+	}
+	// Verify show-keychain-info ran BEFORE find-identity on kcPath.
+	if len(runnerLockedFail.calls) < 3 ||
+		!reflect.DeepEqual(runnerLockedFail.calls[1].args, []string{"show-keychain-info", kcPath}) ||
+		!reflect.DeepEqual(runnerLockedFail.calls[2].args, []string{"find-identity", "-v", "-p", "codesigning", kcPath}) {
+		t.Errorf("unexpected call order: %+v", runnerLockedFail.calls)
+	}
+
+	// Phase 3b: locked build keychain where find-identity returns 0 identities -> ManualImportCommand still empty.
+	runnerLockedZero := &mockRunner{
+		handler: func(call recordedCall) ([]byte, []byte, error) {
+			switch {
+			case reflect.DeepEqual(call.args, []string{"find-identity", "-v", "-p", "codesigning"}):
+				return []byte(defaultFindIdentityOutput), nil, nil
+			case reflect.DeepEqual(call.args, []string{"show-keychain-info", kcPath}):
+				return nil, []byte("User interaction is not allowed."), errors.New("exit status 36")
+			case reflect.DeepEqual(call.args, []string{"find-identity", "-v", "-p", "codesigning", kcPath}):
+				return []byte("     0 valid identities found\n"), nil, nil
+			default:
+				return nil, nil, fmt.Errorf("unexpected args: %v", call.args)
+			}
+		},
+	}
+	mgrLockedZero := NewExecManager(configDir, stateDir, runnerLockedZero, nil, []string{profileDir})
+	status3b, err := mgrLockedZero.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status(locked keychain, 0 identities) failed: %v", err)
+	}
+	if !status3b.BuildKeychainExists || status3b.BuildKeychainUnlocked || status3b.ManualImportCommand != "" {
+		t.Errorf("unexpected locked 0-identity status: %+v", status3b)
+	}
+
+	// Phase 4: unlocked build keychain with 0 identities -> ManualImportCommand IS populated.
+	runnerUnlockedEmpty := &mockRunner{
+		handler: func(call recordedCall) ([]byte, []byte, error) {
+			switch {
+			case reflect.DeepEqual(call.args, []string{"find-identity", "-v", "-p", "codesigning"}):
+				return []byte(defaultFindIdentityOutput), nil, nil
+			case reflect.DeepEqual(call.args, []string{"show-keychain-info", kcPath}):
+				return nil, []byte(`Keychain "` + kcPath + `" timeout=1800s`), nil
+			case reflect.DeepEqual(call.args, []string{"find-identity", "-v", "-p", "codesigning", kcPath}):
+				return []byte("     0 valid identities found\n"), nil, nil
+			default:
+				return nil, nil, fmt.Errorf("unexpected args: %v", call.args)
+			}
+		},
+	}
+	mgrUnlockedEmpty := NewExecManager(configDir, stateDir, runnerUnlockedEmpty, nil, []string{profileDir})
+	status4, err := mgrUnlockedEmpty.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status(unlocked empty keychain) failed: %v", err)
+	}
+	if !status4.BuildKeychainExists || !status4.BuildKeychainUnlocked || status4.ManualImportCommand == "" {
+		t.Errorf("expected Exists=true, Unlocked=true, non-empty ManualImportCommand, got %+v", status4)
+	}
 }
 
 func TestSigningIsolatedKeychainNeverTouchesLoginOrLeaksPassword(t *testing.T) {

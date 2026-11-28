@@ -253,14 +253,17 @@ func (m *ExecManager) Status(ctx context.Context) (protocol.SigningStatusRespons
 
 	if info, statErr := os.Stat(kcPath); statErr == nil && !info.IsDir() {
 		buildExists = true
-		bOut, bStderr, bErr := m.runner.Run(ctx, "security", "find-identity", "-v", "-p", "codesigning", kcPath)
-		if bErr != nil {
-			return protocol.SigningStatusResponse{}, formatRedactedCmdError("security find-identity build keychain", bErr, bStderr)
-		}
-		buildIdentities = parseFindIdentityOutput(string(bOut), kcPath)
-
 		if _, _, infoErr := m.runner.Run(ctx, "security", "show-keychain-info", kcPath); infoErr == nil {
 			buildUnlocked = true
+		}
+
+		bOut, bStderr, bErr := m.runner.Run(ctx, "security", "find-identity", "-v", "-p", "codesigning", kcPath)
+		if bErr != nil {
+			if buildUnlocked {
+				return protocol.SigningStatusResponse{}, formatRedactedCmdError("security find-identity build keychain", bErr, bStderr)
+			}
+		} else {
+			buildIdentities = parseFindIdentityOutput(string(bOut), kcPath)
 		}
 	} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
 		return protocol.SigningStatusResponse{}, fmt.Errorf("signing: stat build keychain %q: %w", kcPath, statErr)
@@ -279,7 +282,7 @@ func (m *ExecManager) Status(ctx context.Context) (protocol.SigningStatusRespons
 		BuildKeychainExists:     buildExists,
 		BuildKeychainUnlocked:   buildUnlocked,
 	}
-	if len(buildIdentities) == 0 {
+	if !buildExists || (buildUnlocked && len(buildIdentities) == 0) {
 		resp.ManualImportCommand = manualImportHint
 	}
 	return resp, nil

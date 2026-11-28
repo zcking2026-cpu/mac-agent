@@ -35,7 +35,7 @@ Always pass the active Windows project root directory explicitly as an absolute 
 3. **Interactive UI Automation (`mac_sim_ui`, powered by AXe)**:
    - **Inspect tree**: `mac_sim_ui(udid="booted", action="describe_ui")` (optional `x`, `y` point filter, `max_bytes` default `65536`).
    - **Tap**: `mac_sim_ui(udid="booted", action="tap", id="loginButton")` — pass **exactly one** selector (`id`, `label`, `value`, or `x` + `y`), with optional `count` and `hold` (seconds).
-   - **Swipe**: `mac_sim_ui(udid="booted", action="swipe", direction="up")` (`direction`: `"up"`, `"down"`, `"left"`, `"right"`, `"scroll-up"`, `"scroll-down"`; optional `inside_id` or `inside_label`).
+   - **Swipe**: `mac_sim_ui(udid="booted", action="swipe", direction="up")` (`direction`: `"up"`, `"down"`, `"left"`, `"right"`, `"scroll-up"`, `"scroll-down"`, `"scroll-left"`, `"scroll-right"` — mapped to `axe gesture <preset>`; optional `inside_id` or `inside_label`).
    - **Type text**: `mac_sim_ui(udid="booted", action="type", text="hello@example.com")`.
    - **Hardware buttons**: `mac_sim_ui(udid="booted", action="button", button="home")` (`"home"`, `"lock"`, `"side-button"`, `"siri"`, `"apple-pay"`; optional `duration`).
 4. **Native Simulator Debug Triggers (`mac_sim_debug`)**:

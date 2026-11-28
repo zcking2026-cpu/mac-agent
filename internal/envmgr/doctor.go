@@ -550,20 +550,29 @@ func (d *Doctor) inspectDevicesAndSigning(ctx context.Context, resp *protocol.En
 	if d.signingProbe != nil {
 		summary := d.signingProbe(ctx)
 		resp.Signing = summary
-		if !summary.BuildKeychainExists || summary.BuildKeychainIdentitiesCount == 0 {
+		switch {
+		case !summary.BuildKeychainExists:
 			resp.Issues = append(resp.Issues, protocol.EnvIssue{
 				Severity:        "info",
+				Component:       "signing",
+				Message:         "Isolated build keychain does not exist yet; create it with mac_signing(action=\"create_keychain\") and import a certificate if building for physical iPhone/iPad devices",
+				AutoInstallable: false,
+				ManualCommand:   "mac-agentd signing import-cert --p12 <path.p12> --profile <path.mobileprovision>",
+			})
+		case !summary.BuildKeychainUnlocked:
+			resp.Issues = append(resp.Issues, protocol.EnvIssue{
+				Severity:        "warning",
+				Component:       "signing",
+				Message:         "Isolated build keychain is locked; call mac_signing(action=\"unlock_keychain\") before physical device signing",
+				AutoInstallable: false,
+			})
+		case summary.BuildKeychainIdentitiesCount == 0:
+			resp.Issues = append(resp.Issues, protocol.EnvIssue{
+				Severity:        "warning",
 				Component:       "signing",
 				Message:         "Isolated build keychain has no code-signing identities yet (needed only for physical iPhone/iPad builds)",
 				AutoInstallable: false,
 				ManualCommand:   "mac-agentd signing import-cert --p12 <path.p12> --profile <path.mobileprovision>",
-			})
-		} else if !summary.BuildKeychainUnlocked {
-			resp.Issues = append(resp.Issues, protocol.EnvIssue{
-				Severity:        "info",
-				Component:       "signing",
-				Message:         "Isolated build keychain is locked; call mac_signing(action=\"unlock_keychain\") before physical device signing",
-				AutoInstallable: false,
 			})
 		}
 	}

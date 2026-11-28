@@ -291,14 +291,19 @@ func hydrateEnv(
 	if effectiveHome == "" {
 		effectiveHome = strings.TrimSpace(homeDir)
 	}
-	var cargoBin string
-	if effectiveHome != "" {
-		if pathSep == ":" {
-			cargoBin = path.Join(strings.TrimRight(effectiveHome, "/"), ".cargo", "bin")
-		} else {
-			cargoBin = filepath.Join(effectiveHome, ".cargo", "bin")
+	joinHomeBin := func(elems ...string) string {
+		if effectiveHome == "" {
+			return ""
 		}
+		if pathSep == ":" {
+			parts := append([]string{strings.TrimRight(effectiveHome, "/")}, elems...)
+			return path.Join(parts...)
+		}
+		parts := append([]string{effectiveHome}, elems...)
+		return filepath.Join(parts...)
 	}
+	cargoBin := joinHomeBin(".cargo", "bin")
+	localBin := joinHomeBin(".local", "bin")
 
 	var mergedParts []string
 	mergedParts = append(mergedParts, extraPath...)
@@ -307,6 +312,9 @@ func hydrateEnv(
 	mergedParts = append(mergedParts, standardMacPriorityPaths...)
 	if cargoBin != "" {
 		mergedParts = append(mergedParts, cargoBin)
+	}
+	if localBin != "" {
+		mergedParts = append(mergedParts, localBin)
 	}
 	mergedParts = append(mergedParts, splitPathEnv(basePathRaw, pathSep)...)
 	mergedParts = append(mergedParts, standardMacSystemPaths...)

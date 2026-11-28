@@ -552,6 +552,15 @@ func TestMCPListsAll21ToolsAndRoutesV2Tools(t *testing.T) {
 	if instRes.IsError || !strings.Contains(instRes.Content[0].Text, `"succeeded"`) {
 		t.Fatalf("mac_env_install failed: %+v", instRes)
 	}
+	pipxMissingRes := callToolJSON(t, h.srv, 4001, "mac_env_install", map[string]any{
+		"manager":  "pipx",
+		"packages": []string{"pymobiledevice3"},
+	})
+	if !pipxMissingRes.IsError ||
+		!strings.Contains(pipxMissingRes.Content[0].Text, "missing_dependency") ||
+		!strings.Contains(pipxMissingRes.Content[0].Text, `"pipx"`) {
+		t.Fatalf("mac_env_install with missing pipx should return 424 missing_dependency with brew pipx hint, got %+v", pipxMissingRes)
+	}
 	hostRes := callToolJSON(t, h.srv, 5, "mac_host_exec", map[string]any{
 		"command": "echo v2-host",
 		"wait_ms": 5000,
@@ -566,7 +575,21 @@ func TestMCPListsAll21ToolsAndRoutesV2Tools(t *testing.T) {
 		t.Fatalf("mac_host_exec sudo should surface sudo_blocked, got %+v", sudoRes)
 	}
 
-	// 4. mac_sim_ui (normal + 424 missing_dependency actionable hint) and mac_sim_debug
+	// 4. mac_sim_ui (schema direction enum + normal + 424 missing_dependency actionable hint) and mac_sim_debug
+	simUIProps, _ := seen["mac_sim_ui"].InputSchema["properties"].(map[string]any)
+	dirProp, _ := simUIProps["direction"].(map[string]any)
+	dirEnum, _ := dirProp["enum"].([]any)
+	dirSet := make(map[string]bool, len(dirEnum))
+	for _, v := range dirEnum {
+		if s, ok := v.(string); ok {
+			dirSet[s] = true
+		}
+	}
+	for _, wantDir := range []string{"up", "down", "left", "right", "scroll-up", "scroll-down", "scroll-left", "scroll-right"} {
+		if !dirSet[wantDir] {
+			t.Fatalf("mac_sim_ui direction enum %v missing %q", dirEnum, wantDir)
+		}
+	}
 	uiRes := callToolJSON(t, h.srv, 7, "mac_sim_ui", map[string]any{
 		"action": "tap",
 		"label":  "Sign In",

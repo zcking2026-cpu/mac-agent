@@ -60,6 +60,7 @@ type Server struct {
 	tools    map[string]registeredTool
 
 	writeMu sync.Mutex
+	logMu   sync.Mutex
 
 	inFlightMu sync.Mutex
 	inFlight   map[string]context.CancelFunc
@@ -367,5 +368,7 @@ func (s *Server) logf(format string, args ...any) {
 	if s.logOut == nil {
 		return
 	}
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
 	_, _ = fmt.Fprintf(s.logOut, "[mac-agent-mcp] "+format+"\n", args...)
 }

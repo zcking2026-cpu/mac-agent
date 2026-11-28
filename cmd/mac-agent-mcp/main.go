@@ -18,7 +18,7 @@ import (
 )
 
 // Version identifies the mac-agent-mcp build version.
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 var newClientFn = client.New
 
@@ -53,6 +53,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 1
 		}
 		return 0
+	case "print-config":
+		if err := cmdPrintConfig(rest, stdout, stderr); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		return 0
 	default:
 		if strings.HasPrefix(sub, "-") {
 			if err := cmdServe(args, stdin, stdout, stderr); err != nil {
@@ -71,12 +77,14 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "mac-agent-mcp - Windows Stdio MCP bridge for mac-agentd")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  mac-agent-mcp [serve] [--config path/to/client.json]")
-	fmt.Fprintln(w, "  mac-agent-mcp check   [--config path/to/client.json]")
+	fmt.Fprintln(w, "  mac-agent-mcp [serve]        [--config path/to/client.json]")
+	fmt.Fprintln(w, "  mac-agent-mcp check          [--config path/to/client.json]")
+	fmt.Fprintln(w, "  mac-agent-mcp print-config   --client antigravity|claude|cursor|codex|generic [--bin path]")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Subcommands:")
-	fmt.Fprintln(w, "  serve   Run the Stdio JSON-RPC 2.0 MCP server (default; logs to stderr)")
-	fmt.Fprintln(w, "  check   Verify Mac connectivity, auth, TLS fingerprint pin, and toolchains")
+	fmt.Fprintln(w, "  serve         Run the Stdio JSON-RPC 2.0 MCP server (default; logs to stderr)")
+	fmt.Fprintln(w, "  check         Verify Mac connectivity, auth, TLS fingerprint pin, and toolchains")
+	fmt.Fprintln(w, "  print-config  Print ready-to-paste MCP client configuration JSON or TOML")
 }
 
 func loadAndValidateClientConfig(args []string, subcmd string, stderr io.Writer) (config.ClientConfig, error) {

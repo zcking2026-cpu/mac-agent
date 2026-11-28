@@ -334,7 +334,7 @@ func TestMCPProtocolInitializeNotificationAndToolsList(t *testing.T) {
 		t.Fatalf("unexpected ping response: %+v", resps[1])
 	}
 
-	// tools/list returns all 11 mac_* tools.
+	// tools/list returns all 21 mac_* tools (11 V1 + 10 V2).
 	if string(resps[2].ID) != "3" || resps[2].Error != nil {
 		t.Fatalf("unexpected tools/list response: %+v", resps[2])
 	}
@@ -347,14 +347,24 @@ func TestMCPProtocolInitializeNotificationAndToolsList(t *testing.T) {
 
 	expected := []string{
 		"mac_artifacts",
+		"mac_desktop_capture",
+		"mac_desktop_control",
+		"mac_device",
+		"mac_env_doctor",
+		"mac_env_install",
 		"mac_exec",
+		"mac_host_exec",
 		"mac_job_cancel",
 		"mac_job_logs",
+		"mac_signing",
 		"mac_sim_control",
+		"mac_sim_debug",
 		"mac_sim_list",
 		"mac_sim_logs",
+		"mac_sim_record",
 		"mac_sim_run",
 		"mac_sim_screenshot",
+		"mac_sim_ui",
 		"mac_status",
 		"mac_sync",
 	}

@@ -49,22 +49,26 @@ func (e *HTTPError) Unwrap() error {
 
 // BlockingInfo extracts structured lock-holder metadata from a 409 workspace_busy response.
 func (e *HTTPError) BlockingInfo() (protocol.BlockingInfo, bool) {
-	if e.APIError.Details == nil {
-		return protocol.BlockingInfo{}, false
-	}
-	raw, ok := e.APIError.Details["blocking"]
-	if !ok || raw == nil {
-		return protocol.BlockingInfo{}, false
-	}
-	encoded, err := json.Marshal(raw)
-	if err != nil {
-		return protocol.BlockingInfo{}, false
-	}
 	var info protocol.BlockingInfo
-	if err := json.Unmarshal(encoded, &info); err != nil {
+	if !e.decodeDetail("blocking", &info) {
 		return protocol.BlockingInfo{}, false
 	}
 	return info, true
+}
+
+func (e *HTTPError) decodeDetail(key string, dst any) bool {
+	if e == nil || e.APIError.Details == nil {
+		return false
+	}
+	raw, ok := e.APIError.Details[key]
+	if !ok || raw == nil {
+		return false
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return false
+	}
+	return json.Unmarshal(encoded, dst) == nil
 }
 
 // SyncOptions configures an incremental Windows-to-Mac workspace sync.
@@ -293,15 +297,6 @@ func (c *Client) PullArtifact(
 	if strings.TrimSpace(remotePath) == "" {
 		return protocol.ArtifactMeta{}, errors.New("remote_path is required")
 	}
-	wsPath, err := validateAbsWorkspacePath(workspacePath, false)
-	if err != nil {
-		return protocol.ArtifactMeta{}, err
-	}
-
-	resolvedDest, err := security.ValidateWindowsWritePath(destPath, wsPath, c.cfg.AllowedOutputDirs, overwrite)
-	if err != nil {
-		return protocol.ArtifactMeta{}, err
-	}
 
 	q := url.Values{}
 	q.Set("path", remotePath)
@@ -310,30 +305,19 @@ func (c *Client) PullArtifact(
 	}
 	endpoint := fmt.Sprintf("/v1/workspaces/%s/artifacts?%s", url.PathEscape(workspaceID), q.Encode())
 
-	resp, err := c.doRequest(ctx, http.MethodGet, endpoint, nil, "")
-	if err != nil {
-		return protocol.ArtifactMeta{}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return protocol.ArtifactMeta{}, decodeHTTPError(resp)
-	}
-
-	archived := strings.EqualFold(strings.TrimSpace(resp.Header.Get("X-Mac-Agent-Archived")), "true")
-	written, shaHex, err := writeFileAtomically(resolvedDest, overwrite, func(w io.Writer) (int64, string, error) {
-		h := sha256.New()
-		mw := io.MultiWriter(w, h)
-		n, copyErr := io.Copy(mw, resp.Body)
-		if copyErr != nil {
-			return n, "", fmt.Errorf("download artifact %q: %w", remotePath, copyErr)
-		}
-		return n, hex.EncodeToString(h.Sum(nil)), nil
-	})
+	resolvedDest, written, shaHex, hdr, err := c.downloadGuardedFile(
+		ctx,
+		endpoint,
+		destPath,
+		workspacePath,
+		overwrite,
+		fmt.Sprintf("download artifact %q", remotePath),
+	)
 	if err != nil {
 		return protocol.ArtifactMeta{}, err
 	}
 
+	archived := strings.EqualFold(strings.TrimSpace(hdr.Get("X-Mac-Agent-Archived")), "true")
 	return protocol.ArtifactMeta{
 		Path:      remotePath,
 		LocalPath: resolvedDest,
@@ -341,6 +325,39 @@ func (c *Client) PullArtifact(
 		SHA256:    shaHex,
 		Archived:  archived,
 	}, nil
+}
+
+func (c *Client) downloadGuardedFile(
+	ctx context.Context,
+	endpoint, destPath, workspacePath string,
+	overwrite bool,
+	opLabel string,
+) (resolvedDest string, written int64, shaHex string, hdr http.Header, err error) {
+	wsPath, err := validateAbsWorkspacePath(workspacePath, false)
+	if err != nil {
+		return "", 0, "", nil, err
+	}
+
+	resolvedDest, err = security.ValidateWindowsWritePath(destPath, wsPath, c.cfg.AllowedOutputDirs, overwrite)
+	if err != nil {
+		return "", 0, "", nil, err
+	}
+
+	resp, err := c.doRequest(ctx, http.MethodGet, endpoint, nil, "")
+	if err != nil {
+		return "", 0, "", nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", 0, "", nil, decodeHTTPError(resp)
+	}
+
+	written, shaHex, err = writeReaderAtomically(resolvedDest, overwrite, resp.Body, opLabel)
+	if err != nil {
+		return "", 0, "", nil, err
+	}
+	return resolvedDest, written, shaHex, resp.Header, nil
 }
 
 // SimList calls GET /v1/simulators to list available Apple simulators.
@@ -421,6 +438,17 @@ func (c *Client) SimScreenshot(ctx context.Context, udid, saveTo, workspacePath 
 	if strings.TrimSpace(udid) == "" {
 		return nil, "", errors.New("simulator udid is required")
 	}
+	return c.fetchGuardedPNG(
+		ctx,
+		"/v1/simulators/"+url.PathEscape(udid)+"/screenshot",
+		saveTo,
+		workspacePath,
+		overwrite,
+		"simulator returned empty screenshot",
+	)
+}
+
+func (c *Client) fetchGuardedPNG(ctx context.Context, endpoint, saveTo, workspacePath string, overwrite bool, emptyMsg string) ([]byte, string, error) {
 	wsPath, err := validateAbsWorkspacePath(workspacePath, false)
 	if err != nil {
 		return nil, "", err
@@ -434,7 +462,7 @@ func (c *Client) SimScreenshot(ctx context.Context, udid, saveTo, workspacePath 
 		}
 	}
 
-	resp, err := c.doRequest(ctx, http.MethodGet, "/v1/simulators/"+url.PathEscape(udid)+"/screenshot", nil, "")
+	resp, err := c.doRequest(ctx, http.MethodGet, endpoint, nil, "")
 	if err != nil {
 		return nil, "", err
 	}
@@ -449,17 +477,11 @@ func (c *Client) SimScreenshot(ctx context.Context, udid, saveTo, workspacePath 
 		return nil, "", fmt.Errorf("read screenshot body: %w", err)
 	}
 	if len(pngBytes) == 0 {
-		return nil, "", errors.New("simulator returned empty screenshot")
+		return nil, "", errors.New(emptyMsg)
 	}
 
 	if resolvedSaveTo != "" {
-		if _, _, err := writeFileAtomically(resolvedSaveTo, overwrite, func(w io.Writer) (int64, string, error) {
-			n, writeErr := w.Write(pngBytes)
-			if writeErr != nil {
-				return int64(n), "", fmt.Errorf("write screenshot %q: %w", resolvedSaveTo, writeErr)
-			}
-			return int64(n), "", nil
-		}); err != nil {
+		if err := writeBytesAtomically(resolvedSaveTo, overwrite, pngBytes); err != nil {
 			return nil, "", err
 		}
 	}
@@ -554,6 +576,29 @@ func decodeHTTPError(resp *http.Response) error {
 		httpErr.APIError = apiErr
 	}
 	return httpErr
+}
+
+func writeBytesAtomically(resolvedDest string, overwrite bool, data []byte) error {
+	_, _, err := writeFileAtomically(resolvedDest, overwrite, func(w io.Writer) (int64, string, error) {
+		n, writeErr := w.Write(data)
+		if writeErr != nil {
+			return int64(n), "", fmt.Errorf("write file %q: %w", resolvedDest, writeErr)
+		}
+		return int64(n), "", nil
+	})
+	return err
+}
+
+func writeReaderAtomically(resolvedDest string, overwrite bool, r io.Reader, opLabel string) (int64, string, error) {
+	return writeFileAtomically(resolvedDest, overwrite, func(w io.Writer) (int64, string, error) {
+		h := sha256.New()
+		mw := io.MultiWriter(w, h)
+		n, copyErr := io.Copy(mw, r)
+		if copyErr != nil {
+			return n, "", fmt.Errorf("%s: %w", opLabel, copyErr)
+		}
+		return n, hex.EncodeToString(h.Sum(nil)), nil
+	})
 }
 
 func writeFileAtomically(resolvedDest string, overwrite bool, writeFn func(io.Writer) (int64, string, error)) (int64, string, error) {

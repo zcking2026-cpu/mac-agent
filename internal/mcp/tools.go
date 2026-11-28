@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"path/filepath"
 	"strings"
 
@@ -15,7 +14,7 @@ import (
 	"github.com/mac-agent/mac-agent/internal/security"
 )
 
-// RegisterMacAgentTools registers all 11 mac_* MCP tools on srv backed by cli.
+// RegisterMacAgentTools registers all 21 mac_* MCP tools (11 V1 + 10 V2) on srv backed by cli.
 func RegisterMacAgentTools(srv *Server, cli *client.Client) {
 	if srv == nil || cli == nil {
 		return
@@ -32,6 +31,7 @@ func RegisterMacAgentTools(srv *Server, cli *client.Client) {
 	registerSimControlTool(srv, cli)
 	registerSimScreenshotTool(srv, cli)
 	registerSimLogsTool(srv, cli)
+	registerV2Tools(srv, cli)
 }
 
 func registerStatusTool(srv *Server, cli *client.Client) {
@@ -581,7 +581,7 @@ func registerSimScreenshotTool(srv *Server, cli *client.Client) {
 			return CallToolResult{}, err
 		}
 
-		metaJSON, _ := json.MarshalIndent(struct {
+		return imageResult([][]byte{pngBytes}, struct {
 			UDID    string `json:"udid"`
 			Bytes   int    `json:"bytes"`
 			SavedTo string `json:"saved_to,omitempty"`
@@ -589,21 +589,7 @@ func registerSimScreenshotTool(srv *Server, cli *client.Client) {
 			UDID:    udid,
 			Bytes:   len(pngBytes),
 			SavedTo: savedPath,
-		}, "", "  ")
-
-		return CallToolResult{
-			Content: []ContentBlock{
-				{
-					Type:     "image",
-					Data:     base64.StdEncoding.EncodeToString(pngBytes),
-					MimeType: "image/png",
-				},
-				{
-					Type: "text",
-					Text: string(metaJSON),
-				},
-			},
-		}, nil
+		})
 	})
 }
 
@@ -724,26 +710,41 @@ func toolErrorResult(msg string) CallToolResult {
 
 func clientErrorResult(err error) CallToolResult {
 	var httpErr *client.HTTPError
-	if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusConflict {
-		blocking, hasBlocking := httpErr.BlockingInfo()
-		payload := struct {
-			Error    string                 `json:"error"`
-			Code     string                 `json:"code"`
-			Hint     string                 `json:"hint"`
-			Blocking *protocol.BlockingInfo `json:"blocking,omitempty"`
-		}{
-			Error: httpErr.Error(),
-			Code:  httpErr.APIError.Code,
-			Hint:  "Workspace is locked by an active operation. Poll with mac_job_logs or stop it with mac_job_cancel.",
-		}
-		if hasBlocking {
-			payload.Blocking = &blocking
-		}
-		if raw, mErr := json.MarshalIndent(payload, "", "  "); mErr == nil {
-			return toolErrorResult(string(raw))
+	if errors.As(err, &httpErr) {
+		if structured, ok := formatV2HTTPError(httpErr); ok {
+			return toolErrorResult(structured)
 		}
 	}
 	return toolErrorResult(err.Error())
+}
+
+func imageResult(pngBlobs [][]byte, summary any) (CallToolResult, error) {
+	blocks := make([]ContentBlock, 0, len(pngBlobs)+1)
+	for _, pngBytes := range pngBlobs {
+		if len(pngBytes) == 0 {
+			continue
+		}
+		blocks = append(blocks, ContentBlock{
+			Type:     "image",
+			Data:     base64.StdEncoding.EncodeToString(pngBytes),
+			MimeType: "image/png",
+		})
+	}
+	return imageBlocksResult(blocks, summary)
+}
+
+func imageBlocksResult(imageBlocks []ContentBlock, summary any) (CallToolResult, error) {
+	metaJSON, err := json.MarshalIndent(summary, "", "  ")
+	if err != nil {
+		return CallToolResult{}, fmt.Errorf("marshal tool summary: %w", err)
+	}
+	blocks := make([]ContentBlock, 0, len(imageBlocks)+1)
+	blocks = append(blocks, imageBlocks...)
+	blocks = append(blocks, ContentBlock{
+		Type: "text",
+		Text: string(metaJSON),
+	})
+	return CallToolResult{Content: blocks}, nil
 }
 
 func objectSchema(props map[string]any, required []string) map[string]any {
@@ -775,6 +776,29 @@ func intProp(desc string) map[string]any {
 	return map[string]any{
 		"type":        "integer",
 		"description": desc,
+	}
+}
+
+func numberProp(desc string) map[string]any {
+	return map[string]any{
+		"type":        "number",
+		"description": desc,
+	}
+}
+
+func objectProp(desc string) map[string]any {
+	return map[string]any{
+		"type":                 "object",
+		"description":          desc,
+		"additionalProperties": true,
+	}
+}
+
+func stringMapProp(desc string) map[string]any {
+	return map[string]any{
+		"type":                 "object",
+		"description":          desc,
+		"additionalProperties": map[string]any{"type": "string"},
 	}
 }
 

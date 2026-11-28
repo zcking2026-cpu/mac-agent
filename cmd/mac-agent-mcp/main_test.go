@@ -192,3 +192,92 @@ func TestCLICheckAndServe(t *testing.T) {
 		t.Fatalf("env-based check output missing OK:\n%s", stdout.String())
 	}
 }
+
+func TestCLIPrintConfigAllClientsValid(t *testing.T) {
+	if Version != "0.2.0" {
+		t.Fatalf("Version = %q, want 0.2.0", Version)
+	}
+
+	winExe := `C:\Users\Alice Smith\.local\bin\mac-agent-mcp.exe`
+
+	for _, clientName := range []string{"antigravity", "claude", "cursor", "generic"} {
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"print-config", "--client", clientName, "--bin", winExe}, nil, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("print-config --client %s exit=%d stderr=%s", clientName, code, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("print-config --client %s wrote unexpected stderr: %s", clientName, stderr.String())
+		}
+		raw := stdout.String()
+		if !strings.Contains(raw, `"C:\\Users\\Alice Smith\\.local\\bin\\mac-agent-mcp.exe"`) {
+			t.Fatalf("print-config --client %s missing escaped Windows exe path:\n%s", clientName, raw)
+		}
+
+		var parsed struct {
+			MCPServers map[string]struct {
+				Command string   `json:"command"`
+				Args    []string `json:"args"`
+			} `json:"mcpServers"`
+		}
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			t.Fatalf("print-config --client %s emitted invalid JSON: %v\n%s", clientName, err, raw)
+		}
+		entry, ok := parsed.MCPServers["mac-agent"]
+		if !ok {
+			t.Fatalf("print-config --client %s missing mcpServers.mac-agent: %+v", clientName, parsed)
+		}
+		if entry.Command != winExe {
+			t.Fatalf("print-config --client %s command=%q, want %q", clientName, entry.Command, winExe)
+		}
+		if len(entry.Args) != 1 || entry.Args[0] != "serve" {
+			t.Fatalf("print-config --client %s args=%v, want [serve]", clientName, entry.Args)
+		}
+	}
+
+	// Codex emits valid TOML [mcp_servers.mac-agent] with TOML-escaped Windows path.
+	var codexOut, codexErr bytes.Buffer
+	code := run([]string{"print-config", "--client", "codex", "--bin", winExe}, nil, &codexOut, &codexErr)
+	if code != 0 {
+		t.Fatalf("print-config --client codex exit=%d stderr=%s", code, codexErr.String())
+	}
+	tomlText := codexOut.String()
+	for _, want := range []string{
+		"[mcp_servers.mac-agent]",
+		`command = "C:\\Users\\Alice Smith\\.local\\bin\\mac-agent-mcp.exe"`,
+		`args = ["serve"]`,
+	} {
+		if !strings.Contains(tomlText, want) {
+			t.Fatalf("codex TOML missing %q:\n%s", want, tomlText)
+		}
+	}
+
+	// Default --bin resolves os.Executable() (or falls back to %USERPROFILE%\.local\bin\mac-agent-mcp.exe).
+	var defOut, defErr bytes.Buffer
+	if code := run([]string{"print-config", "--client", "generic"}, nil, &defOut, &defErr); code != 0 {
+		t.Fatalf("print-config default --bin failed: exit=%d stderr=%s", code, defErr.String())
+	}
+	var defParsed struct {
+		MCPServers map[string]struct {
+			Command string   `json:"command"`
+			Args    []string `json:"args"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(defOut.Bytes(), &defParsed); err != nil {
+		t.Fatalf("default --bin emitted invalid JSON: %v\n%s", err, defOut.String())
+	}
+	if strings.TrimSpace(defParsed.MCPServers["mac-agent"].Command) == "" {
+		t.Fatalf("default --bin resolved empty command")
+	}
+
+	// Missing or invalid --client returns non-zero exit code.
+	for _, badArgs := range [][]string{
+		{"print-config"},
+		{"print-config", "--client", "unknown"},
+	} {
+		var badOut, badErr bytes.Buffer
+		if code := run(badArgs, nil, &badOut, &badErr); code == 0 {
+			t.Fatalf("expected non-zero exit for %v", badArgs)
+		}
+	}
+}

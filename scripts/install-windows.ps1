@@ -1,0 +1,116 @@
+#requires -Version 5.1
+[CmdletBinding()]
+param(
+    [string]$MacUrl,
+    [string]$Token,
+    [string]$TlsFingerprint,
+    [string[]]$AllowedOutputDirs,
+    [string]$BinaryPath,
+    [switch]$Force
+)
+
+$ErrorActionPreference = 'Stop'
+
+$hasUrl = -not [string]::IsNullOrWhiteSpace($MacUrl)
+$hasToken = -not [string]::IsNullOrWhiteSpace($Token)
+if ($hasUrl -xor $hasToken) {
+    throw 'Both -MacUrl and -Token must be provided together when configuring client.json.'
+}
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
+    $BinaryPath = Join-Path $repoRoot 'dist\mac-agent-mcp-windows-amd64.exe'
+}
+if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
+    throw "mac-agent-mcp binary not found at '$BinaryPath'. Run .\scripts\build.ps1 first or pass -BinaryPath."
+}
+
+$pluginSrc = Join-Path $repoRoot 'plugin\mac-agent'
+if (-not (Test-Path -LiteralPath (Join-Path $pluginSrc 'plugin.json') -PathType Leaf)) {
+    throw "Antigravity plugin source not found at '$pluginSrc'."
+}
+
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+# 1. Install mac-agent-mcp.exe to %USERPROFILE%\.local\bin\mac-agent-mcp.exe
+$binDir = Join-Path $env:USERPROFILE '.local\bin'
+New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+$targetBin = Join-Path $binDir 'mac-agent-mcp.exe'
+
+$srcResolved = (Resolve-Path -LiteralPath $BinaryPath).Path
+$dstResolved = $targetBin
+if (Test-Path -LiteralPath $targetBin) {
+    $dstResolved = (Resolve-Path -LiteralPath $targetBin).Path
+}
+if (-not [string]::Equals($srcResolved, $dstResolved, [System.StringComparison]::OrdinalIgnoreCase)) {
+    Copy-Item -LiteralPath $srcResolved -Destination $targetBin -Force
+}
+Write-Host "Installed binary: $targetBin"
+
+# 2. Write %USERPROFILE%\.config\mac-agent\client.json (if -MacUrl and -Token supplied)
+$configDir = Join-Path $env:USERPROFILE '.config\mac-agent'
+$clientConfigPath = Join-Path $configDir 'client.json'
+
+if ($hasUrl -and $hasToken) {
+    if ((Test-Path -LiteralPath $clientConfigPath) -and (-not $Force)) {
+        Write-Host "Preserving existing client config at $clientConfigPath (pass -Force to overwrite)."
+    }
+    else {
+        New-Item -ItemType Directory -Force -Path $configDir | Out-Null
+        $cfg = [ordered]@{
+            url   = $MacUrl.Trim()
+            token = $Token.Trim()
+        }
+        if (-not [string]::IsNullOrWhiteSpace($TlsFingerprint)) {
+            $cfg['tls_fingerprint'] = $TlsFingerprint.Trim()
+        }
+        if ($AllowedOutputDirs -and $AllowedOutputDirs.Count -gt 0) {
+            $cleanDirs = @($AllowedOutputDirs | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
+            if ($cleanDirs.Count -gt 0) {
+                $cfg['allowed_output_dirs'] = [string[]]$cleanDirs
+            }
+        }
+        $json = ($cfg | ConvertTo-Json -Depth 4) + "`n"
+        [System.IO.File]::WriteAllText($clientConfigPath, $json, $utf8NoBom)
+        Write-Host "Wrote client config: $clientConfigPath"
+    }
+}
+elseif (Test-Path -LiteralPath $clientConfigPath) {
+    Write-Host "Preserving existing client config at $clientConfigPath."
+}
+else {
+    Write-Warning "No client.json written because -MacUrl and -Token were not provided."
+    Write-Host "Create $clientConfigPath or re-run with -MacUrl and -Token before running checks."
+}
+
+# 3. Install Antigravity plugin bundle to %USERPROFILE%\.gemini\config\plugins\mac-agent\
+# Never read or modify ~/.gemini/config/config.json; Antigravity auto-discovers plugins here.
+$pluginsRoot = Join-Path $env:USERPROFILE '.gemini\config\plugins'
+New-Item -ItemType Directory -Force -Path $pluginsRoot | Out-Null
+$pluginDest = Join-Path $pluginsRoot 'mac-agent'
+if (Test-Path -LiteralPath $pluginDest) {
+    Remove-Item -LiteralPath $pluginDest -Recurse -Force
+}
+Copy-Item -LiteralPath $pluginSrc -Destination $pluginDest -Recurse -Force
+
+$mcpConfigPath = Join-Path $pluginDest 'mcp_config.json'
+$mcpTemplate = [System.IO.File]::ReadAllText($mcpConfigPath, $utf8NoBom)
+$quotedBin = ConvertTo-Json -InputObject $targetBin
+$escapedBin = $quotedBin.Substring(1, $quotedBin.Length - 2)
+$renderedMcp = $mcpTemplate.Replace('__MAC_AGENT_MCP_BIN__', $escapedBin)
+$null = $renderedMcp | ConvertFrom-Json
+[System.IO.File]::WriteAllText($mcpConfigPath, $renderedMcp, $utf8NoBom)
+Write-Host "Installed Antigravity plugin: $pluginDest"
+
+# 4. Run connectivity/auth/toolchain check when client.json is present
+if (Test-Path -LiteralPath $clientConfigPath -PathType Leaf) {
+    Write-Host "Running connectivity check: $targetBin check"
+    & $targetBin check --config $clientConfigPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "mac-agent-mcp check failed with exit code $LASTEXITCODE"
+    }
+}
+else {
+    Write-Host "Skipping check (client.json not configured yet). After configuring, run:"
+    Write-Host "  `"$targetBin`" check"
+}

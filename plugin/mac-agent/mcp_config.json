@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "mac-agent": {
+      "command": "__MAC_AGENT_MCP_BIN__",
+      "args": [
+        "serve"
+      ]
+    }
+  }
+}

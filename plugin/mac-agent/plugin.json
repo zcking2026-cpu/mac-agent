@@ -1,0 +1,11 @@
+{
+  "name": "mac-agent",
+  "displayName": "Mac Agent",
+  "description": "Offload iOS, Swift, Xcode, CocoaPods, and macOS/Tauri builds, incremental workspace sync, artifact retrieval, and headless iOS Simulator debugging to a LAN Mac.",
+  "version": "0.1.0",
+  "suggestedPrompts": [
+    "Check Mac daemon connectivity, toolchains, and available iOS Simulators",
+    "Build this iOS project for the Simulator, launch it, and inspect a screenshot",
+    "Run a macOS Tauri build on the remote Mac and pull the resulting bundle to Windows"
+  ]
+}

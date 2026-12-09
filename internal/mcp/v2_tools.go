@@ -874,6 +874,9 @@ func formatV2HTTPError(httpErr *client.HTTPError) (string, bool) {
 	case httpErr.StatusCode == http.StatusConflict && httpErr.APIError.Code == "screen_locked":
 		env.Hint = "macOS screen is locked. Unlock the Mac display to capture or drive desktop GUI, or use headless tools (mac_exec, mac_sim_ui, mac_sim_record, mac_device) instead."
 
+	case httpErr.StatusCode == http.StatusNotFound && httpErr.APIError.Code == "window_not_found":
+		env.Hint = "Target desktop window no longer exists or cannot be captured. Call mac_desktop_capture(action='windows') to refresh window_id, or omit window_id / specify display to capture the full display."
+
 	case httpErr.StatusCode == http.StatusConflict && httpErr.APIError.Code == "recording_busy":
 		if active, ok := httpErr.ActiveRecordingInfo(); ok {
 			env.Active = &active

@@ -525,6 +525,28 @@ func TestDesktopWindowsScreenshotUITreeAndControlActions(t *testing.T) {
 		if got := len(runner.Calls()); got != prevCalls {
 			t.Errorf("expected 0 runner calls on invalid Screenshot args, got %d", got-prevCalls)
 		}
+
+		// Closed/stale CGWindowID maps screencapture stderr to ErrWindowNotFound; display errors stay generic.
+		staleRunner := &mockRunner{
+			handler: func(call recordedCall) ([]byte, []byte, error) {
+				if call.name == stubHelper && reflect.DeepEqual(call.args, []string{"status"}) {
+					return []byte(`{"screen_locked":false,"accessibility_granted":true,"screen_recording_granted":true}`), nil, nil
+				}
+				if call.name == "screencapture" {
+					return nil, []byte("could not create image from window\n"), errors.New("exit status 1")
+				}
+				t.Fatalf("unexpected call: %q %v", call.name, call.args)
+				return nil, nil, nil
+			},
+		}
+		staleDrv := NewExecDriver(t.TempDir(), "~/.local/bin/mac-agentd", staleRunner)
+		staleDrv.helperPath = stubHelper
+		if _, err := staleDrv.Screenshot(context.Background(), 5575, 0); !errors.Is(err, ErrWindowNotFound) {
+			t.Fatalf("stale window Screenshot err = %v, want ErrWindowNotFound", err)
+		}
+		if _, err := staleDrv.Screenshot(context.Background(), 0, 1); err == nil || errors.Is(err, ErrWindowNotFound) {
+			t.Fatalf("display Screenshot err = %v, want non-ErrWindowNotFound error", err)
+		}
 	})
 
 	t.Run("ui_tree clamping and pid resolution via windows", func(t *testing.T) {

@@ -604,6 +604,35 @@ func TestV3LeaseEndpointsAndEnforcement(t *testing.T) {
 	}
 	assertAPIErrorCode(t, h.doJSON(t, http.MethodDelete, "/v1/leases/"+deskLease.LeaseID, nil), http.StatusNotFound, "not_found")
 
+	// Verify lease_release audit record decodes with exact target & owner and never leaks raw lease_id.
+	assertLeaseReleaseAudited := func(expectedTarget, expectedOwner, leakedID string) {
+		t.Helper()
+		auditRaw, readErr := os.ReadFile(h.audit.Path())
+		if readErr != nil {
+			t.Fatalf("read audit.jsonl after lease_release: %v", readErr)
+		}
+		if strings.Contains(string(auditRaw), leakedID) {
+			t.Fatalf("audit.jsonl leaked raw lease_id %q:\n%s", leakedID, string(auditRaw))
+		}
+		found := false
+		for _, line := range strings.Split(strings.TrimSpace(string(auditRaw)), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var entry security.AuditEntry
+			if uerr := json.Unmarshal([]byte(line), &entry); uerr != nil {
+				t.Fatalf("unmarshal audit line %q: %v", line, uerr)
+			}
+			if entry.Action == "lease_release" && entry.Target == expectedTarget && entry.Command == "owner="+expectedOwner && entry.Outcome == "succeeded" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("missing lease_release audit record for target=%q owner=%q in:\n%s", expectedTarget, expectedOwner, string(auditRaw))
+		}
+	}
+	assertLeaseReleaseAudited("desktop", "desktop-agent", deskLease.LeaseID)
+
 	recStale := h.doJSONWithHeaders(t, http.MethodPost, "/v1/desktop/control", protocol.DesktopControlRequest{Action: "click", X: &x, Y: &y}, map[string]string{
 		lease.HeaderName: deskLease.LeaseID,
 	})
@@ -748,6 +777,12 @@ func TestV3LeaseEndpointsAndEnforcement(t *testing.T) {
 	}); recSimStopOK.Code != http.StatusOK {
 		t.Fatalf("holder sim recording stop = %d, want 200 (body=%s)", recSimStopOK.Code, recSimStopOK.Body.String())
 	}
+
+	// Releasing a targeted simulator lease records resource:target + owner in audit.jsonl without leaking lease_id.
+	if recSimDel := h.doJSON(t, http.MethodDelete, "/v1/leases/"+simLease1.LeaseID, nil); recSimDel.Code != http.StatusOK {
+		t.Fatalf("DELETE simulator lease = %d, want 200 (body=%s)", recSimDel.Code, recSimDel.Body.String())
+	}
+	assertLeaseReleaseAudited("simulator:"+simLease1.Target, "sim-agent-1", simLease1.LeaseID)
 
 	// 6. Explicit simulator acquire with boot=true rolls back lease if Boot fails.
 	_ = h.leases.Release(simLease2.LeaseID)

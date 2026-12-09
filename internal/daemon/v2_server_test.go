@@ -56,12 +56,25 @@ func runFakeRecorderProcess() {
 	if len(os.Args) < 2 {
 		os.Exit(2)
 	}
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(os.Args[0])), ".exe")
 	outPath := os.Args[len(os.Args)-1]
 	isLarge := false
-	for _, a := range os.Args[1:] {
+	isEmptyDiagnostic := false
+	for i, a := range os.Args[1:] {
 		if a == "99999999-9999-9999-9999-999999999999" {
 			isLarge = true
 		}
+		if base == "screencapture" && a == "-V" {
+			fmt.Fprintln(os.Stderr, "screencapture: -V conflicts with SIGINT finalization")
+			os.Exit(2)
+		}
+		if base == "screencapture" && a == "-l" && i+2 < len(os.Args) && os.Args[i+2] == "9998" {
+			isEmptyDiagnostic = true
+		}
+	}
+	if isEmptyDiagnostic {
+		fmt.Fprintln(os.Stderr, "screencapture: could not create movie for window 9998")
+		os.Exit(0)
 	}
 
 	var sigCh chan os.Signal
@@ -767,6 +780,53 @@ func TestV2AuthEnforcedAndBlockSudoAcrossJobsAndHostExec(t *testing.T) {
 		t.Fatalf("audit.jsonl leaked env secret:\n%s", auditStr)
 	}
 
+	// Host exec argv with metacharacters inside secret values (e.g. '&', '=') redacts full tokens on both failed & succeeded paths.
+	_ = h.doJSON(t, http.MethodPost, "/v1/host/exec", protocol.HostExecRequest{
+		Argv:   []string{"/usr/bin/security", "unlock-keychain", "-p", "sample&suffix", "build.keychain-db"},
+		WaitMs: 2000,
+	})
+	recArgvOK := h.doJSON(t, http.MethodPost, "/v1/host/exec", protocol.HostExecRequest{
+		Argv:   []string{"brew", "--token", "c2FtcGxl="},
+		WaitMs: 5000,
+	})
+	if recArgvOK.Code != http.StatusOK {
+		t.Fatalf("POST /v1/host/exec brew argv status = %d, want 200 (body=%s)", recArgvOK.Code, recArgvOK.Body.String())
+	}
+	// Quoted shell script passed through command (including `bash -c --`) must redact nested P12 password in persisted audit.jsonl.
+	_ = h.doJSON(t, http.MethodPost, "/v1/host/exec", protocol.HostExecRequest{
+		Command: `sh -c 'security import cert.p12 -k build.keychain-db -P dummy-p12-nested'`,
+		WaitMs:  2000,
+	})
+	_ = h.doJSON(t, http.MethodPost, "/v1/host/exec", protocol.HostExecRequest{
+		Command: `bash -c -- 'security import cert.p12 -k build.keychain-db -P dummy-p12-dashdash'`,
+		WaitMs:  2000,
+	})
+	_ = h.doJSON(t, http.MethodPost, "/v1/host/exec", protocol.HostExecRequest{
+		Command: `if security unlock-keychain -p dummy-cond-pass build.keychain-db; then mkdir -p /tmp/cond-ok; fi`,
+		WaitMs:  2000,
+	})
+	_ = h.doJSON(t, http.MethodPost, "/v1/host/exec", protocol.HostExecRequest{
+		Argv:   []string{"brew", "notes; security unlock-keychain", "-p", "benign-docs"},
+		WaitMs: 5000,
+	})
+	auditBytes2, err := os.ReadFile(h.audit.Path())
+	if err != nil {
+		t.Fatalf("re-read audit.jsonl: %v", err)
+	}
+	auditStr2 := string(auditBytes2)
+	for _, leak := range []string{"sample&suffix", "suffix", "c2FtcGxl", "dummy-p12-nested", "dummy-p12-dashdash", "dummy-cond-pass"} {
+		if strings.Contains(auditStr2, leak) {
+			t.Fatalf("audit.jsonl leaked secret %q:\n%s", leak, auditStr2)
+		}
+	}
+	if !strings.Contains(auditStr2, "unlock-keychain -p [REDACTED] build.keychain-db") ||
+		!strings.Contains(auditStr2, "brew --token [REDACTED]") ||
+		!strings.Contains(auditStr2, "import cert.p12 -k build.keychain-db -P [REDACTED]") ||
+		!strings.Contains(auditStr2, "mkdir -p /tmp/cond-ok") ||
+		!strings.Contains(auditStr2, "brew notes; security unlock-keychain -p benign-docs") {
+		t.Fatalf("expected redacted audit entries in:\n%s", auditStr2)
+	}
+
 	// allow_host_exec: false returns 403 forbidden.
 	disabled := false
 	hDisabled := newV2TestHarness(t, func(c *config.DaemonConfig) {
@@ -1168,6 +1228,12 @@ func TestV2DesktopRoutesAndGuards(t *testing.T) {
 	}
 
 	h.desktop.mu.Lock()
+	h.desktop.screenshotErr = desktop.ErrWindowNotFound
+	h.desktop.mu.Unlock()
+	recShotMissingWin := h.doJSON(t, http.MethodGet, "/v1/desktop/screenshot?window_id=9999", nil)
+	assertAPIErrorCode(t, recShotMissingWin, http.StatusNotFound, "window_not_found")
+
+	h.desktop.mu.Lock()
 	h.desktop.screenshotErr = nil
 	h.desktop.mu.Unlock()
 	recShotOK := h.doJSON(t, http.MethodGet, "/v1/desktop/screenshot?window_id=101", nil)
@@ -1211,6 +1277,28 @@ func TestV2DesktopRoutesAndGuards(t *testing.T) {
 	var deskStopped protocol.RecordingInfo
 	if err := json.Unmarshal(recDeskStop.Body.Bytes(), &deskStopped); err != nil || deskStopped.Status != protocol.RecordingStopped {
 		t.Fatalf("unexpected stopped desktop RecordingInfo: err=%v info=%+v", err, deskStopped)
+	}
+
+	// Empty desktop recording must fail and surface screencapture stderr through the recording status API.
+	recEmptyStart := h.doJSON(t, http.MethodPost, "/v1/desktop/record/start", protocol.DesktopRecordStartRequest{WindowID: 9998, MaxDurationSec: 30})
+	if recEmptyStart.Code != http.StatusOK {
+		t.Fatalf("desktop empty record/start = %d, want 200 (body=%s)", recEmptyStart.Code, recEmptyStart.Body.String())
+	}
+	var emptyRec protocol.RecordingInfo
+	if err := json.Unmarshal(recEmptyStart.Body.Bytes(), &emptyRec); err != nil {
+		t.Fatalf("decode empty desktop RecordingInfo: %v", err)
+	}
+	waitForRecordingBytes(t, h, emptyRec.RecordingID)
+	recEmptyStatus := h.doJSON(t, http.MethodGet, "/v1/recordings/"+emptyRec.RecordingID, nil)
+	if recEmptyStatus.Code != http.StatusOK {
+		t.Fatalf("GET empty recording = %d, want 200 (body=%s)", recEmptyStatus.Code, recEmptyStatus.Body.String())
+	}
+	var emptyFinal protocol.RecordingInfo
+	if err := json.Unmarshal(recEmptyStatus.Body.Bytes(), &emptyFinal); err != nil {
+		t.Fatalf("decode empty recording final status: %v", err)
+	}
+	if emptyFinal.Status != protocol.RecordingFailed || emptyFinal.SizeBytes != 0 || !strings.Contains(emptyFinal.Error, "could not create movie for window 9998") {
+		t.Fatalf("unexpected empty recording failure: %+v", emptyFinal)
 	}
 
 	// 4. POST /v1/desktop/ui-tree & POST /v1/desktop/control

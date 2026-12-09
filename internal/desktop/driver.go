@@ -64,6 +64,8 @@ var (
 	ErrScreenLocked = errors.New("desktop: screen is locked")
 	// ErrTCCDenied indicates a required macOS TCC permission (Accessibility or Screen Recording) is missing.
 	ErrTCCDenied = errors.New("desktop: macOS TCC permission denied")
+	// ErrWindowNotFound indicates the target CGWindowID no longer exists or cannot be captured.
+	ErrWindowNotFound = errors.New("desktop: window not found")
 )
 
 // TCCDeniedError describes a missing macOS TCC permission and identifies the responsible binary
@@ -211,6 +213,10 @@ func (d *ExecDriver) Screenshot(ctx context.Context, windowID, display int) ([]b
 
 	_, stderr, err := d.runner.Run(ctx, "screencapture", args...)
 	if err != nil {
+		msg := strings.TrimSpace(string(stderr))
+		if windowID > 0 && strings.Contains(strings.ToLower(msg), "could not create image from window") {
+			return nil, fmt.Errorf("%w (window_id=%d): %s", ErrWindowNotFound, windowID, msg)
+		}
 		return nil, formatCmdError("screencapture", err, stderr)
 	}
 

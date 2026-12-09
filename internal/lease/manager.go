@@ -341,6 +341,13 @@ func (m *Manager) Renew(leaseID string, ttlSec int) (protocol.LeaseInfo, error) 
 
 // Release immediately revokes the active lease matching leaseID (in constant time).
 func (m *Manager) Release(leaseID string) error {
+	_, err := m.ReleaseInfo(leaseID)
+	return err
+}
+
+// ReleaseInfo immediately revokes the active lease matching leaseID (in constant time)
+// and returns its redacted metadata (LeaseID="") for audit logging.
+func (m *Manager) ReleaseInfo(leaseID string) (protocol.LeaseInfo, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -349,10 +356,11 @@ func (m *Manager) Release(leaseID string) error {
 
 	rec := m.findLeaseByIDLocked(leaseID)
 	if rec == nil {
-		return ErrLeaseNotFound
+		return protocol.LeaseInfo{}, ErrLeaseNotFound
 	}
+	info := m.toLeaseInfoLocked(rec, now, false)
 	m.removeLeaseLocked(rec)
-	return nil
+	return info, nil
 }
 
 // List returns all active leases sorted by (Resource, Target) with LeaseID redacted to "".

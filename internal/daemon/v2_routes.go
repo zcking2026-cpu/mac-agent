@@ -184,7 +184,6 @@ func (s *server) handleHostExec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cmdDisplay := formatCommandSummary(req.Command, req.Argv)
 	target := strings.TrimSpace(req.Cwd)
 	if target == "" {
 		target = "$HOME"
@@ -208,7 +207,8 @@ func (s *server) handleHostExec(w http.ResponseWriter, r *http.Request) {
 			s.logAudit(security.AuditEntry{
 				Action:     "host_exec",
 				Target:     target,
-				Command:    cmdDisplay,
+				Command:    req.Command,
+				Argv:       req.Argv,
 				Outcome:    "denied",
 				DurationMs: durationMs,
 				Error:      err.Error(),
@@ -218,7 +218,8 @@ func (s *server) handleHostExec(w http.ResponseWriter, r *http.Request) {
 			s.logAudit(security.AuditEntry{
 				Action:     "host_exec",
 				Target:     target,
-				Command:    cmdDisplay,
+				Command:    req.Command,
+				Argv:       req.Argv,
 				Outcome:    "conflict",
 				DurationMs: durationMs,
 				Error:      err.Error(),
@@ -227,7 +228,8 @@ func (s *server) handleHostExec(w http.ResponseWriter, r *http.Request) {
 			s.logAudit(security.AuditEntry{
 				Action:     "host_exec",
 				Target:     target,
-				Command:    cmdDisplay,
+				Command:    req.Command,
+				Argv:       req.Argv,
 				Outcome:    "failed",
 				DurationMs: durationMs,
 				Error:      err.Error(),
@@ -241,10 +243,15 @@ func (s *server) handleHostExec(w http.ResponseWriter, r *http.Request) {
 	if info.Status == protocol.JobRunning {
 		outcome = "started"
 	}
+	auditCmd := req.Command
+	if len(req.Argv) == 0 && auditCmd == "" {
+		auditCmd = info.Command
+	}
 	s.logAudit(security.AuditEntry{
 		Action:     "host_exec",
 		Target:     target,
-		Command:    info.Command,
+		Command:    auditCmd,
+		Argv:       req.Argv,
 		Outcome:    outcome,
 		ExitCode:   info.ExitCode,
 		DurationMs: info.DurationMs,
@@ -1011,6 +1018,10 @@ func writeDesktopError(w http.ResponseWriter, err error) {
 		writeAPIError(w, http.StatusConflict, "screen_locked", err.Error(), nil)
 		return
 	}
+	if errors.Is(err, desktop.ErrWindowNotFound) {
+		writeAPIError(w, http.StatusNotFound, "window_not_found", err.Error(), nil)
+		return
+	}
 	var tccErr *desktop.TCCDeniedError
 	if errors.As(err, &tccErr) {
 		writeAPIError(w, http.StatusForbidden, "tcc_permission_denied", tccErr.Error(), map[string]any{
@@ -1053,9 +1064,4 @@ func hasValidationToken(msg string) bool {
 	return false
 }
 
-func formatCommandSummary(command string, argv []string) string {
-	if len(argv) > 0 {
-		return strings.Join(argv, " ")
-	}
-	return command
-}
+

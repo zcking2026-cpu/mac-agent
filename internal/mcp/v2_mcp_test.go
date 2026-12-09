@@ -175,6 +175,9 @@ func (m *mockMCPDeviceDriver) Screenshot(_ context.Context, _ string) ([]byte, e
 	if m.screenshotErr != nil {
 		return nil, m.screenshotErr
 	}
+	if m.screenshotErr != nil {
+		return nil, m.screenshotErr
+	}
 	return m.screenshotData, nil
 }
 
@@ -212,6 +215,7 @@ type mockMCPDesktopDriver struct {
 	mu             sync.Mutex
 	status         protocol.DesktopStatus
 	screenshotData []byte
+	screenshotErr  error
 }
 
 func (m *mockMCPDesktopDriver) Status(_ context.Context) (protocol.DesktopStatus, error) {
@@ -236,6 +240,9 @@ func (m *mockMCPDesktopDriver) Screenshot(_ context.Context, _, _ int) ([]byte, 
 			ResponsibleBinary: "~/.local/bin/mac-agentd",
 			Instructions:      "Enable Screen Recording for ~/.local/bin/mac-agentd",
 		}
+	}
+	if m.screenshotErr != nil {
+		return nil, m.screenshotErr
 	}
 	return m.screenshotData, nil
 }
@@ -850,6 +857,13 @@ func TestMCPListsAll22ToolsAndRoutesV2Tools(t *testing.T) {
 	}
 	h.desktop.mu.Lock()
 	h.desktop.status.ScreenRecordingGranted = true
+	h.desktop.screenshotErr = desktop.ErrWindowNotFound
+	h.desktop.mu.Unlock()
+	if winMissRes := callToolJSON(t, h.srv, 450, "mac_desktop_capture", map[string]any{"action": "screenshot", "window_id": 9999}); !winMissRes.IsError || !strings.Contains(winMissRes.Content[0].Text, "window_not_found") || !strings.Contains(winMissRes.Content[0].Text, "action='windows'") {
+		t.Fatalf("expected window_not_found with refresh hint, got %+v", winMissRes)
+	}
+	h.desktop.mu.Lock()
+	h.desktop.screenshotErr = nil
 	h.desktop.mu.Unlock()
 
 	deskRecStart := callToolJSON(t, h.srv, 46, "mac_desktop_capture", map[string]any{

@@ -203,7 +203,7 @@ func (m *Manager) StartDesktopRecordingWithLease(ctx context.Context, windowID, 
 		return protocol.RecordingInfo{}, fmt.Errorf("recording: invalid window_id %d", windowID)
 	}
 	effectiveSec := clampDurationSec(maxDurationSec, m.maxDurationSec)
-	target, args := desktopRecordingArgs(windowID, effectiveSec)
+	target, args := desktopRecordingArgs(windowID)
 	return m.startCustomWithLease(ctx, "desktop", target, effectiveSec, strings.TrimSpace(leaseKey), "screencapture", args)
 }
 
@@ -211,14 +211,18 @@ func simulatorRecordingArgs(udid string) []string {
 	return []string{"simctl", "io", udid, "recordVideo", "--codec=h264", "--force"}
 }
 
-func desktopRecordingArgs(windowID, effectiveSec int) (string, []string) {
+// desktopRecordingArgs builds `screencapture` video flags WITHOUT `-V <sec>`:
+// on macOS, `screencapture -v` only installs its graceful SIGINT MP4-finalization
+// handler when `-V` is omitted (passing `-V` causes SIGINT from either Stop() or
+// the auto-stop timer to abort and discard the MP4 with 0 bytes). Duration limits
+// are enforced cleanly by superviseRecording's autoStopDur timer sending SIGINT.
+func desktopRecordingArgs(windowID int) (string, []string) {
 	target := "display"
 	args := []string{"-v", "-x"}
 	if windowID > 0 {
 		target = fmt.Sprintf("window:%d", windowID)
 		args = append(args, "-l", strconv.Itoa(windowID))
 	}
-	args = append(args, "-V", strconv.Itoa(effectiveSec))
 	return target, args
 }
 
@@ -692,6 +696,9 @@ func (m *Manager) superviseRecording(
 	case sizeBytes == 0:
 		finalStatus = protocol.RecordingFailed
 		errMsg = "recording output file is empty"
+		if detail := errBuf.String(); detail != "" {
+			errMsg += ": " + detail
+		}
 	default:
 		finalStatus = protocol.RecordingStopped
 	}

@@ -173,13 +173,15 @@ func (s *server) handleLeaseRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if err := s.leases.Release(id); err != nil {
+	info, err := s.leases.ReleaseInfo(id)
+	if err != nil {
 		writeLeaseError(w, err)
 		return
 	}
 	s.logAudit(security.AuditEntry{
 		Action:  "lease_release",
-		Target:  id,
+		Target:  formatLeaseAuditTarget(info),
+		Command: fmt.Sprintf("owner=%s", info.Owner),
 		Outcome: "succeeded",
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -188,14 +190,18 @@ func (s *server) handleLeaseRelease(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *server) auditLeaseAcquire(info protocol.LeaseInfo, force bool) {
+func formatLeaseAuditTarget(info protocol.LeaseInfo) string {
 	target := info.Resource
 	if info.Target != "" {
 		target += ":" + info.Target
 	}
+	return target
+}
+
+func (s *server) auditLeaseAcquire(info protocol.LeaseInfo, force bool) {
 	s.logAudit(security.AuditEntry{
 		Action:  "lease_acquire",
-		Target:  target,
+		Target:  formatLeaseAuditTarget(info),
 		Command: fmt.Sprintf("owner=%s force=%v ttl_sec=%d", info.Owner, force, info.TTLSec),
 		Outcome: "succeeded",
 	})

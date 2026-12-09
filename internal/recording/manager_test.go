@@ -94,6 +94,9 @@ func TestRecordingHelperProcess(t *testing.T) {
 		}
 	case "empty_exit0":
 		os.Exit(0)
+	case "empty_exit0_stderr":
+		fmt.Fprintln(os.Stderr, "could not create video from window")
+		os.Exit(0)
 	case "exit130":
 		os.Exit(130)
 	case "fail":
@@ -556,21 +559,21 @@ func TestRecordingWrappersFailureCleanupAndClamping(t *testing.T) {
 	if strings.Join(simArgs, "|") != strings.Join(wantSimArgs, "|") {
 		t.Fatalf("simArgs = %v, want %v", simArgs, wantSimArgs)
 	}
-	dispTarget, dispBase := desktopRecordingArgs(0, 120)
+	dispTarget, dispBase := desktopRecordingArgs(0)
 	if dispTarget != "display" {
 		t.Fatalf("dispTarget = %q, want display", dispTarget)
 	}
 	dispArgs := buildOutputArgs(dispBase, "/tmp/rec-2.mp4")
-	wantDispArgs := []string{"-v", "-x", "-V", "120", "/tmp/rec-2.mp4"}
+	wantDispArgs := []string{"-v", "-x", "/tmp/rec-2.mp4"}
 	if strings.Join(dispArgs, "|") != strings.Join(wantDispArgs, "|") {
 		t.Fatalf("dispArgs = %v, want %v", dispArgs, wantDispArgs)
 	}
-	winTarget, winBase := desktopRecordingArgs(42, 30)
+	winTarget, winBase := desktopRecordingArgs(42)
 	if winTarget != "window:42" {
 		t.Fatalf("winTarget = %q, want window:42", winTarget)
 	}
 	winArgs := buildOutputArgs(winBase, "/tmp/rec-3.mp4")
-	wantWinArgs := []string{"-v", "-x", "-l", "42", "-V", "30", "/tmp/rec-3.mp4"}
+	wantWinArgs := []string{"-v", "-x", "-l", "42", "/tmp/rec-3.mp4"}
 	if strings.Join(winArgs, "|") != strings.Join(wantWinArgs, "|") {
 		t.Fatalf("winArgs = %v, want %v", winArgs, wantWinArgs)
 	}
@@ -667,6 +670,18 @@ func TestRecordingInterruptExitAndEmptyOutputRegression(t *testing.T) {
 	}
 	if _, _, err := mgr.FilePath(emptyRec.RecordingID); err == nil {
 		t.Fatalf("expected FilePath on 0-byte exit-0 recording to fail")
+	}
+
+	// 2b. Helper exiting 0 with 0 bytes AND stderr diagnostic preserves stderr detail in Error.
+	emptyStderrRec, err := mgr.StartCustom(ctx, "desktop", "display-empty0-stderr", 30, os.Args[0], helperRecorderArgs("empty_exit0_stderr"))
+	if err != nil {
+		t.Fatalf("StartCustom empty_exit0_stderr failed: %v", err)
+	}
+	termEmptyStderr := waitForTerminalRecording(t, mgr, emptyStderrRec.RecordingID)
+	if termEmptyStderr.Status != protocol.RecordingFailed ||
+		!strings.Contains(termEmptyStderr.Error, "recording output file is empty") ||
+		!strings.Contains(termEmptyStderr.Error, "could not create video from window") {
+		t.Fatalf("expected empty output error with stderr detail, got: %+v", termEmptyStderr)
 	}
 
 	// 3. Direct isExpectedInterruptExit checks (exit 130 -> true, exit 7 -> false, nil/non-ExitError -> false).
